@@ -4,6 +4,31 @@ The primary comparison is the difference in online greedy route cost between two
 
 Both arms use 50 customers, uniform training locations, DoD 0.2–0.8, a 10-hour call horizon, wide windows, 200 epochs of 12,800 instances, batch size 256, Adam at 0.0001, and four PPO passes. The objective is distance plus total service-start lateness. Both use the existing batched full-graph greedy **training baseline** for their advantage estimates. This holds the baseline procedure fixed while changing the information available to the actor. Recursive greedy validation selects the lowest equally weighted mean on fixed validation sets at DoD 0.2, 0.5 and 0.8, every two epochs and at the final epoch.
 
+## Fine-tune with more weight on lateness
+
+Array tasks 0–2 train with `distance + lateness`. Tasks 3–5 train with `distance + 2 × lateness`. Each pair restores the same seed's actor, Adam state and saved RNG state from `continuation/26517908/seed-SEED/models/*/*/epoch-99.pt`. Both arms run epochs 100–139 with raw decoder scores and the current revealed greedy baseline. The same training weight applies to the sampled and baseline routes in each arm.
+
+Both arms select their best fine-tuning checkpoint using `distance + lateness` on the existing validation sets. They evaluate the selected checkpoints with greedy dispatch on the already uploaded test set `data/26413` using that same objective. That test set was used to identify the lateness gap, so the comparison measures the trade-off on a known benchmark.
+
+Sync the updated checkout and run from your HEC home directory. Each task requests one GPU by count on `astro`. [HEC GPU guide](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/revealed-ppo-lateness.sh" .
+sbatch revealed-ppo-lateness.sh
+```
+
+Logs go to `~/revealed-lateness.ARRAY_ID_TASK.out`. Checkpoints, histories, and greedy evaluations go to `artifacts/revealed-ppo/lateness/ARRAY_ID/seed-SEED/gamma-WEIGHT/` in the HEC checkout.
+
+Once all six tasks finish, replace `ARRAY_ID` with the array job number to write `metrics.csv` and `paired.csv` in the array's results directory. The report includes the archived raw-100 and capacity-aware reference evaluations from the same test set.
+
+```bash
+module add miniforge
+cd "$global_storage/learning-pdtrp"
+.venv/bin/python experiments/revealed-ppo/summarize_lateness.py artifacts/revealed-ppo/lateness/ARRAY_ID
+```
+
+Compare the `gamma-2` and `gamma-1` results per seed. Use mean objective and distance to measure the cost of any reliability gain. Use the p99 objective and the fraction of routes with over ten minutes of summed lateness to measure that gain.
+
 ## Continue current-revealed PPO and test decoder clipping
 
 The two job arrays use seeds 0–2, the same 100-epoch training budget per seed and the same generated validation sets. Both use revealed encoding for the actor and its current greedy baseline, 50 customers, 12,800 training instances per epoch, batch size 256, four PPO passes and Adam at 0.0001.

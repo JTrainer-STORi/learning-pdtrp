@@ -60,6 +60,8 @@ def get_options(args=None):
                                     help='DoDs for generated validation sets (default: 0.2 0.5 0.8); use one for fixed-DoD training')
     parser.add_argument('--validation-seed', '--validation_seed', type=int, default=None,
                         help='Seed for generated held-out validation data, independent of training seed (default: 12345)')
+    parser.add_argument('--validation-lateness-weight', type=float, default=None,
+                        help='Lateness weight for time-window validation (defaults to the training --gamma)')
     parser.add_argument('--training-data-seed', '--training_data_seed', type=int, default=None,
                         help='Optional independent per-epoch data seed for matched ablations; unset retains the training RNG stream')
     parser.add_argument('--val_batch_size', type=int, default=1,
@@ -310,6 +312,11 @@ def get_options(args=None):
         opts.validation_seed = saved.get('validation_seed', 12345)
     if not 0 <= opts.validation_seed < 2**32:
         parser.error('--validation-seed must be between 0 and 2**32 - 1')
+    if opts.validation_lateness_weight is None:
+        opts.validation_lateness_weight = saved.get('validation_lateness_weight')
+    weight = opts.validation_lateness_weight
+    if weight is not None and (not math.isfinite(weight) or weight < 0):
+        parser.error('--validation-lateness-weight must be finite and nonnegative')
     if opts.training_data_seed is None:
         opts.training_data_seed = saved.get('training_data_seed')
     if opts.training_data_seed is not None and not 0 <= opts.training_data_seed < 2**32:

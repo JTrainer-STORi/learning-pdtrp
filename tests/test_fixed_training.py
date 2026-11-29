@@ -61,6 +61,35 @@ def test_invalid_validation_dods_are_rejected(value):
         get_options(['--validation-dods', value])
 
 
+def test_validation_lateness_weight_matches_control_without_changing_training(tmp_path):
+    argv = ['--problem', 'pdctrptw', '--min-customers', '10', '--max-customers', '10',
+            '--training-data-seed', '7', '--epoch_size', '2', '--batch_size', '2',
+            '--val_size', '2', '--validation-dods', '.5']
+    control = get_options(argv)
+    heavier = get_options(argv + ['--gamma', '2', '--validation-lateness-weight', '1'])
+    options_pairs = (
+        (make_training_dataset(PDCTRPTW, control, 0), make_training_dataset(PDCTRPTW, heavier, 0), 2),
+        (make_validation_datasets(PDCTRPTW, control)[0], make_validation_datasets(PDCTRPTW, heavier)[0], 1),
+    )
+    for expected, actual, weight in options_pairs:
+        for a, b in zip(expected, actual):
+            assert a['gamma'].item() == 1
+            assert b['gamma'].item() == weight
+            for key in a.keys() - {'gamma'}:
+                torch.testing.assert_close(a[key], b[key], rtol=0, atol=0)
+
+    heavier.validation_lateness_weight = None
+    assert make_validation_datasets(PDCTRPTW, heavier)[0][0]['gamma'].item() == 2
+    (tmp_path / 'args.json').write_text(json.dumps({'validation_lateness_weight': 1}))
+    assert get_options(['--resume', str(tmp_path / 'epoch-0.pt')]).validation_lateness_weight == 1
+
+
+@pytest.mark.parametrize('value', ['-1', 'nan', 'inf'])
+def test_invalid_validation_lateness_weight_is_rejected(value):
+    with pytest.raises(SystemExit):
+        get_options(['--validation-lateness-weight', value])
+
+
 def test_validation_sources_are_exclusive_and_resume_keeps_specialist_dod(tmp_path):
     with pytest.raises(SystemExit):
         get_options(['--validation-dods', '.5', '--val_datasets', 'holdout.txt'])

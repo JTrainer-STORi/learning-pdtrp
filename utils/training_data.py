@@ -29,9 +29,12 @@ def make_validation_datasets(problem, opts):
     try:
         np.random.seed(opts.validation_seed)
         sources = opts.val_datasets or getattr(opts, 'validation_dods', None) or (0.2, 0.5, 0.8)
+        validation_weight = getattr(opts, 'validation_lateness_weight', None)
         for source in sources:
             generated = not isinstance(source, str)
             options = training_dataset_options(opts)
+            if validation_weight is not None:
+                options["gamma"] = validation_weight
             options.update(
                 filename=None if generated else source,
                 min_total=opts.max_total, max_total=opts.max_total,

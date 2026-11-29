@@ -3,6 +3,8 @@
 import argparse
 from pathlib import Path
 
+import numpy as np
+
 from compare_raw import greedy_results
 from summarize import write_csv
 
@@ -23,15 +25,26 @@ def summarize(raw, clipped):
         ("full-ppo", "clipped-100"),
         ("reference", "clipped-100"),
     )
-    hashes = (raw / "seed-0" / "raw-40" / "evaluation-inputs.sha256").read_bytes()
+    summarize_greedy(raw, methods, contrasts, dataset_seed=26413)
+
+
+def summarize_greedy(output, methods, contrasts, dataset_seed, *, include_tail=False):
+    hashes = None
     records, paired = [], []
     for seed in (0, 1, 2):
         costs = {}
         for method, root, clipping, baseline in methods:
             case = root / f"seed-{seed}" / method
-            if (case / "evaluation-inputs.sha256").read_bytes() != hashes:
+            case_hashes = (case / "evaluation-inputs.sha256").read_bytes()
+            if hashes is not None and case_hashes != hashes:
                 raise ValueError(f"Test datasets differ in {case}")
-            rows, costs[method] = greedy_results(case, seed, clipping, baseline, dataset_seed=26413)
+            hashes = case_hashes
+            rows, costs[method] = greedy_results(case, seed, clipping, baseline, dataset_seed=dataset_seed)
+            if include_tail:
+                for row in rows:
+                    cell = row["location"], row["dod"]
+                    row["p99_cost"] = np.quantile(costs[method][cell], .99)
+                    row["late_route_fraction"] = row["routes_over_10_minutes_late"] / row["routes"]
             records.extend(dict(seed=seed, method=method, **row) for row in rows)
 
         for control, candidate in contrasts:
@@ -42,8 +55,8 @@ def summarize(raw, clipped):
                                    pct_change=100 * diff.mean() / ref.mean(),
                                    wins=int((diff < -1e-5).sum()), ties=int((abs(diff) <= 1e-5).sum()),
                                    losses=int((diff > 1e-5).sum())))
-    write_csv(raw / "metrics.csv", records)
-    write_csv(raw / "paired.csv", paired)
+    write_csv(output / "metrics.csv", records)
+    write_csv(output / "paired.csv", paired)
 
 
 if __name__ == "__main__":

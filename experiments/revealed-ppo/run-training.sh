@@ -8,7 +8,8 @@ export ROLLOUT_SIZE=1280 ROLLOUT_BATCH_SIZE=256 DEVICE=auto ENABLE_WANDB=0
 export OUTPUT_DIR="$CASE/models" LOG_DIR="$CASE/logs"
 git rev-parse HEAD > "$CASE/git-revision.txt"
 sha256sum nets/dynamic_attention_model.py nets/encoders/transformer_encoder.py \
-    train.py run.py options.py reinforce_baselines.py scripts/train-policy.sh experiments/revealed-ppo/run-training.sh "$0" > "$CASE/source.sha256"
+    train.py run.py options.py reinforce_baselines.py utils/training_data.py scripts/train-policy.sh \
+    experiments/revealed-ppo/run-training.sh "$0" > "$CASE/source.sha256"
 nvidia-smi --query-gpu=name,memory.total --format=csv > "$CASE/gpu.csv"
 python -c 'import torch; assert torch.cuda.is_available(), "CUDA unavailable"'
 
