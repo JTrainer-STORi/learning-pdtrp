@@ -34,6 +34,7 @@ from utils.solver_budgets import (
     run_solver_budget_sweep,
     validate_solver_budget_arguments,
 )
+from problems.location_generation import skew_spatio_temporal_options
 from problems.utils import generate_scaled_demands, read_vrplib, sample_ortec_customer_indices
 from problems.time_windows import add_time_window_arguments, validate_time_window_arguments
 from problems.ortec_locations import load_ortec_locations, make_ortec_location_dataset
@@ -640,6 +641,9 @@ def make_scenario(
     n_subregions=1,
     arrival_weights=None,
     arrival_skews=None,
+    *,
+    shuffled_calls=False,
+    skew_v2=False,
 ):
     service_mean, service_std = service_time_parameters(actual)
     if ortec is not None:
@@ -652,6 +656,12 @@ def make_scenario(
                 ortec, problem_name, n_total, dod, min_trips, max_trips
             )
     else:
+        geography = {}
+        if skew_v2:
+            # Both variants draw a permutation seed so the base draws match.
+            call_seed = int(np.random.randint(0, 2**32, dtype=np.uint32))
+            geography = dict(randomize_customer_ids=True,
+                             shuffled_call_seed=call_seed if shuffled_calls else None)
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             sampled = problem.make_dataset(
                 min_total=n_total,
@@ -673,6 +683,7 @@ def make_scenario(
                 vehicle_capacity=1.0,
                 min_trips_required_lb=min_trips,
                 min_trips_required_ub=max_trips,
+                **geography,
             )[0]
     current_time = float(state.cur_times.item())
     visited = state.visited_[0, 0]
@@ -889,6 +900,9 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
     scenario_count = 0
     improvement_count = 0
     termination_counts = Counter()
+    geography = {}
+    if getattr(args, "skew_spatio_temporal_v2", False):
+        geography = dict(skew_v2=True, shuffled_calls=args.shuffle_dynamic_calls)
     while not state.all_finished():
         feasible = ~state.get_mask()[0, 0]
         feasible_customers = feasible.clone()
@@ -915,6 +929,7 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
                         getattr(args, "n_subregions", 1),
                         getattr(args, "arrival_weights", None),
                         getattr(args, "arrival_skews", None),
+                        **geography,
                     )
                 )
             jobs = [
@@ -1018,14 +1033,22 @@ def parse_args(argv=None):
         "--max-trips", type=int, default=9,
         help="Upper trip bound for sampled demand generation; does not cap depot returns",
     )
-    ortec_mode = parser.add_mutually_exclusive_group()
-    ortec_mode.add_argument(
+    geography = parser.add_mutually_exclusive_group()
+    geography.add_argument(
         "--use-ortec",
         help="Legacy ORTEC datasets with the imported road-duration matrix",
     )
-    ortec_mode.add_argument(
+    geography.add_argument(
         "--ortec-locations",
         help="ORTEC coordinate-only source; use synthetic timing priors and Euclidean travel",
+    )
+    geography.add_argument(
+        "--skew-spatio-temporal-v2", action="store_true",
+        help="Sample future requests with the randomized-ID four-quadrant skew preset",
+    )
+    parser.add_argument(
+        "--shuffle-dynamic-calls", action="store_true",
+        help="Permute call times within each skew-v2 scenario's dynamic customer set",
     )
     parser.add_argument(
         "--dimension-scale", type=float, default=1.0,
@@ -1034,7 +1057,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--n-subregions",
         type=int,
-        default=1,
+        default=None,
         help="Spatial regions used for scenario sampling (1 is uniform on the unit square)",
     )
     parser.add_argument("--arrival-weights", nargs="+", type=int)
@@ -1060,6 +1083,15 @@ def parse_args(argv=None):
         parser.error("dimension-scale must be finite and positive")
     validate_service_time_arguments(parser, args)
     validate_time_window_arguments(parser, args)
+    if args.shuffle_dynamic_calls and not args.skew_spatio_temporal_v2:
+        parser.error("--shuffle-dynamic-calls requires --skew-spatio-temporal-v2")
+    if args.skew_spatio_temporal_v2:
+        if any(value is not None for value in (args.n_subregions, args.arrival_weights, args.arrival_skews)):
+            parser.error("--skew-spatio-temporal-v2 sets the subregions, arrival weights and arrival skews")
+        for key, value in skew_spatio_temporal_options().items():
+            setattr(args, key, value)
+    elif args.n_subregions is None:
+        args.n_subregions = 1
     if args.arrival_weights is not None and len(args.arrival_weights) != args.n_subregions:
         parser.error("arrival-weights must have one value per subregion")
     if args.arrival_skews is not None and len(args.arrival_skews) != args.n_subregions:
@@ -1187,6 +1219,15 @@ def run_evaluation(args):
     }
     if getattr(args, "solve_budget_seconds", None) is not None:
         result["solve_seconds"] = args.solve_budget_seconds
+    if args.skew_spatio_temporal_v2:
+        result["distribution"] = "skew-spatio-temporal-v2"
+        if args.shuffle_dynamic_calls:
+            result["distribution"] += "-shuffled-calls"
+        result["scenario_arrival_prior"] = {
+            **skew_spatio_temporal_options(),
+            "randomize_customer_ids": True,
+            "shuffle_dynamic_calls": args.shuffle_dynamic_calls,
+        }
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, indent=2))

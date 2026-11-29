@@ -68,6 +68,35 @@ cd "$global_storage/learning-pdtrp"
     --ortec-array artifacts/revealed-ppo/main-table/ORTEC_ARRAY_ID
 ```
 
+### Solver baselines on skewed test data
+
+The six CPU arrays use the existing `main-table-26414` bundle. Each array has 24 tasks for four problems, three DoDs and two call patterns, with all 100 instances per cell. Task 0 starts with PDTRP, intact calls and DoD 0.2. DoD varies fastest, then call pattern, then problem. All jobs verify the staged input checksums.
+
+| Array | Settings |
+|---|---|
+| `skew-online` | Online OR-Tools at 30 ms, 100 ms, 1 s and 5 s per replan |
+| `skew-oracle` | Clairvoyant OR-Tools with 60 s without a strict best improvement per solve |
+| `skew-msa-k5-1s` | Five scenarios, 1 s per scenario |
+| `skew-msa-k10-1s` | Ten scenarios, 1 s per scenario |
+| `skew-msa-k20-1s` | Twenty scenarios, 1 s per scenario |
+| `skew-msa-k10-5s` | Ten scenarios, 5 s per scenario |
+
+Online OR-Tools replans from revealed requests, using the three-minute service prior mean. MSA uses seed 0 and samples service durations and future requests. Its intact scenarios use the skew-v2 prior. Its shuffled-call scenarios use the same spatial prior and shuffle simulated dynamic call times before determining which requests are still in the future. The clairvoyant oracle sees all requests and their realized service durations.
+
+After syncing, submit from your HEC home directory. The online and oracle jobs each use one core on `serial`. MSA uses one worker per scenario, plus one parent core, on `parallel`. The four MSA arrays together use at most 308 cores with the supplied throttles. [HEC serial jobs](https://lancaster-hec.readthedocs.io/en/latest/submit.html) · [HEC parallel jobs](https://lancaster-hec.readthedocs.io/en/latest/parallel.html)
+
+```bash
+cp "$global_storage/learning-pdtrp"/experiments/revealed-ppo/revealed-ppo-skew-*.sh .
+sbatch revealed-ppo-skew-online.sh
+sbatch revealed-ppo-skew-oracle.sh
+sbatch revealed-ppo-skew-msa-k5-1s.sh
+sbatch revealed-ppo-skew-msa-k10-1s.sh
+sbatch revealed-ppo-skew-msa-k20-1s.sh
+sbatch revealed-ppo-skew-msa-k10-5s.sh
+```
+
+Logs are in `~/skew-METHOD.ARRAY_ID_TASK.out`. Results go to `artifacts/revealed-ppo/skew-baselines/ARRAY_ID/METHOD/PROBLEM/CALL_PATTERN/dod-DOD/`. Online budgets write `samples.csv` and `summary.json` under `solve-SECONDSs/`. The oracle writes the same two files directly in the cell directory. MSA writes `results.solve-SECONDSs.json` with per-instance scores. Pair with the policy results by problem, call pattern, DoD and zero-based sample ID. The online timer measures solver time, and the MSA and policy route timers include their execution loops.
+
 ## Fine-tune with more weight on lateness
 
 Array tasks 0–2 train with `distance + lateness`. Tasks 3–5 train with `distance + 2 × lateness`. Each pair restores the same seed's actor, Adam state and saved RNG state from `continuation/26517908/seed-SEED/models/*/*/epoch-99.pt`. Both arms run epochs 100–139 with raw decoder scores and the current revealed greedy baseline. The same training weight applies to the sampled and baseline routes in each arm.

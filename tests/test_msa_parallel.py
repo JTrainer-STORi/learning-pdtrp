@@ -55,6 +55,46 @@ def evaluation_args(workers=1):
     )
 
 
+def test_msa_skew_v2_matches_the_test_generator_and_shuffled_call_control(monkeypatch):
+    preset = msa.parse_args(CLI_ARGS + ["--skew-spatio-temporal-v2"])
+    shuffled = msa.parse_args(CLI_ARGS + ["--skew-spatio-temporal-v2", "--shuffle-dynamic-calls"])
+    assert preset.n_subregions == shuffled.n_subregions == 4
+    assert preset.arrival_weights == [5, 1, 5, 1]
+    assert preset.arrival_skews == ["early", "uniform", "late", "uniform"]
+    with pytest.raises(SystemExit):
+        msa.parse_args(CLI_ARGS + ["--shuffle-dynamic-calls"])
+    actual = actual_input()
+    make_dataset = PDTRP.make_dataset
+    samples = []
+
+    def capture(**options):
+        assert options["randomize_customer_ids"]
+        dataset = make_dataset(**options)
+        samples.append(dataset[0])
+        return dataset
+
+    monkeypatch.setattr(PDTRP, "make_dataset", staticmethod(capture))
+    results = []
+    for opts in (preset, shuffled):
+        np.random.seed(54321)
+        results.append(msa.make_scenario(
+            PDTRP, "pdtrp", actual, PDTRP.make_state(actual), 21,
+            opts.dod, opts.min_trips, opts.max_trips,
+            n_subregions=opts.n_subregions, arrival_weights=opts.arrival_weights,
+            arrival_skews=opts.arrival_skews, skew_v2=True,
+            shuffled_calls=opts.shuffle_dynamic_calls,
+        ))
+    intact, permuted = samples
+    torch.testing.assert_close(intact["all_nodes"], permuted["all_nodes"], rtol=0, atol=0)
+    torch.testing.assert_close(intact["service_times"], permuted["service_times"], rtol=0, atol=0)
+    a, b = intact["arrival_times"], permuted["arrival_times"]
+    assert torch.equal(a > 0, b > 0)
+    assert not torch.equal(a, b)
+    torch.testing.assert_close(a.sort().values, b.sort().values, rtol=0, atol=0)
+    np.testing.assert_array_equal(results[0]["distance"], results[1]["distance"])
+    assert not np.array_equal(results[0]["arrival_times"], results[1]["arrival_times"])
+
+
 def coordinated_worker(job):
     """Require two active children without comparing machine-dependent speed."""
     directory, token = job
