@@ -36,9 +36,9 @@ def read_cell(directory, stem, width, samples, manifest):
     return routes, decisions[:, 2]
 
 
-def load_manifest(folder, seed, width, samples, checkpoint):
+def load_manifest(folder, seed, width, samples, checkpoint, *, problem="pdctrptw"):
     manifest = json.loads((folder / "manifest.json").read_text())
-    expected = dict(training_seed=seed, evaluation_seed=12346, problem="pdctrptw",
+    expected = dict(training_seed=seed, evaluation_seed=12346, problem=problem,
                     offset=0, rollout_candidates=width, rollout_wait_penalty=0,
                     num_samples_requested=samples, record_decision_times=True,
                     dataset_parameters=dict(speed=4, time_horizon=10, latest_end=2))

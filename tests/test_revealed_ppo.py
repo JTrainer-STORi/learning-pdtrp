@@ -2,11 +2,15 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch.utils.data import DataLoader
 
 from nets.dynamic_attention_model import DynamicAttentionModel
 from nets.encoders.transformer_encoder import TransformerEncoder
-from problems import PDCTRPTW
+from options import get_options
+from problems import PDCTRP, PDCTRPTW
 from tests.test_time_window_slack import inputs
+from utils.data_utils import dataset_to_input
+from utils.training_data import make_training_dataset
 
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
@@ -82,3 +86,22 @@ def test_replay_spans_multiple_encoder_chunks_and_long_static_segments():
     torch.testing.assert_close(scores, expected, atol=2e-5, rtol=1e-5)
     scores.mean().backward()
     assert model.init_embed_depot.weight.grad.isfinite().all()
+
+
+def test_pdctrp_scaled_time_features_work_in_revealed_ppo_and_online_inference():
+    opts = get_options(['--problem', 'pdctrp', '--min-customers', '8', '--max-customers', '8',
+                        '--training-data-seed', '7', '--time-horizon-per-customer', '.2',
+                        '--epoch_size', '2', '--batch_size', '2'])
+    samples = make_training_dataset(PDCTRP, opts, 0)
+    batch = next(iter(DataLoader(samples, batch_size=2)))
+    data = dataset_to_input(batch, 'pdctrp', 'cpu')
+    model = DynamicAttentionModel(PDCTRP, 16, TransformerEncoder, 1, n_heads=2,
+                                  use_time_feature=True, use_arrival_times=True, scale_times=True)
+    model.eval()
+    model.set_decode_type('greedy')
+    with torch.no_grad():
+        cost, old, trace = model(data, mode='revealed', record_decisions=True)
+        torch.testing.assert_close(model.score_decisions(data, trace), old, atol=2e-5, rtol=1e-5)
+        single = dataset_to_input(samples[0], 'pdctrp', 'cpu')
+        online, _, _ = model(single, mode='recursive')
+        torch.testing.assert_close(online, cost[:1])

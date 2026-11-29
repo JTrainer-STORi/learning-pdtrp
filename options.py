@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import torch
+from problems.location_generation import add_skew_presets, skew_spatio_temporal_options
 from problems.size_conventions import CUSTOMER_SIZE_CONVENTION, resolve_node_bounds
 from problems.time_windows import add_time_window_arguments, validate_time_window_arguments
 from problems.time_horizon import validate_hours_per_customer
@@ -31,7 +32,11 @@ def get_options(args=None):
                         help='The minimum ratio of dynamic nodes')
     parser.add_argument('--max_dod', type=float, default=0.8,
                         help='The maximum ratio of dynamic nodes')
-    parser.add_argument('--n_subregions', type=int, default=1,
+    geography = parser.add_mutually_exclusive_group()
+    add_skew_presets(geography)
+    geography.add_argument('--ortec-training-locations', nargs='+',
+                           help='Sample training coordinates from these ORTEC source files with synthetic dynamics')
+    parser.add_argument('--n_subregions', type=int,
                         help='Number of subregions to generate the customers in. Passing 1 will generate customers uniformly in the unit square.')
     parser.add_argument('--dimension_scale', type=float, default=1.0,
                         help='Scale of generated coordinates, default is the unit square')
@@ -218,6 +223,8 @@ def get_options(args=None):
                         help='Save checkpoint every n epochs (default 1), 0 to save no checkpoints')
     parser.add_argument('--save-best-validation', action='store_true',
                         help='Also save best-validation.pth for evaluation, selected by mean validation objective; resume from epoch checkpoints')
+    parser.add_argument('--best-validation-milestones', type=int, nargs='+', default=(),
+                        help='Retain the best validation checkpoint through these completed-epoch counts')
     parser.add_argument('--load_path', 
                         help='Path to load model parameters and optimizer state from')
     parser.add_argument('--resume', 
@@ -240,6 +247,10 @@ def get_options(args=None):
                         help='Print query times for the model to stdout')
     opts = parser.parse_args(args)
     validate_time_window_arguments(parser, opts)
+    if opts.best_validation_milestones and (
+        not opts.save_best_validation or min(opts.best_validation_milestones) < 1
+    ):
+        parser.error('--best-validation-milestones requires --save-best-validation and positive epoch counts')
 
     saved = {}
     if opts.resume:
@@ -247,6 +258,23 @@ def get_options(args=None):
         if os.path.isfile(saved_args):
             with open(saved_args) as handle:
                 saved = json.load(handle)
+    custom_locations = any(value is not None for value in (
+        opts.n_subregions, opts.arrival_weights, opts.arrival_skews, opts.use_ortec,
+    ))
+    if (opts.skew_version is not None or opts.ortec_training_locations) and custom_locations:
+        parser.error('A geography preset cannot be combined with --n_subregions, '
+                     '--arrival_weights, --arrival_skews or --use_ortec')
+    if opts.skew_version is None and not opts.ortec_training_locations and not custom_locations:
+        opts.ortec_training_locations = saved.get('ortec_training_locations')
+        opts.skew_version = saved.get('skew_version')
+        if opts.skew_version is None and saved.get('skew_spatio_temporal'):
+            opts.skew_version = 1
+    opts.skew_spatio_temporal = opts.skew_version is not None
+    if opts.skew_spatio_temporal:
+        for key, value in skew_spatio_temporal_options().items():
+            setattr(opts, key, value)
+    elif opts.n_subregions is None:
+        opts.n_subregions = 1
     if opts.tanh_clipping is None:
         opts.tanh_clipping = saved.get('tanh_clipping', 10.)
     if opts.baseline is None:

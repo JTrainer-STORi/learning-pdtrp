@@ -6,6 +6,8 @@ usage() {
 Usage: scripts/train-policy.sh PROBLEM [MAX_CUSTOMERS] [SEED] [-- EXTRA_ARGS...]
 
 PROBLEM is one of: pdtrp, pdctrp, pdtrptw, pdctrptw.
+Pass -- --skew-spatio-temporal-v2 for the skew preset with randomized customer IDs.
+Pass -- --skew-spatio-temporal for the historical quadrant-ordered preset.
 
 Environment variables:
   DEVICE=auto|cpu|GPU_INDEX  Execution device (default: auto)
@@ -128,7 +130,6 @@ python -u run.py \
     --validation-seed "$VALIDATION_SEED" \
     --neighbors "$NEIGHBORS" \
     --knn_strat "$KNN_STRAT" \
-    --n_subregions 1 \
     --n_epochs "$N_EPOCHS" \
     --epoch_size "$EPOCH_SIZE" \
     --batch_size "$BATCH_SIZE" \

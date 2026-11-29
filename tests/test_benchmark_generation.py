@@ -1,4 +1,4 @@
-"""Uniform-uniform N=50 benchmarks survive serialization and remain reproducible."""
+"""Synthetic benchmarks survive serialization and remain reproducible."""
 
 import hashlib
 import json
@@ -11,12 +11,59 @@ import pytest
 import torch
 
 import generate_data
+from options import get_options
 from evaluate_model_free import nearest_neighbour
 from utils import load_problem
 from utils.data_utils import dataset_to_input
+from utils.training_data import make_training_dataset, make_validation_datasets
 
 
 PROBLEMS = ("pdtrp", "pdctrp", "pdtrptw", "pdctrptw")
+
+
+@pytest.mark.parametrize("problem_name", PROBLEMS)
+@pytest.mark.parametrize("flag", ["--skew-spatio-temporal", "--skew-spatio-temporal-v2"])
+def test_skew_preset_matches_training_validation_and_saved_test_rows(tmp_path, problem_name, flag):
+    problem = load_problem(problem_name)
+    opts = get_options([
+        "--problem", problem_name, flag, "--min-customers", "20",
+        "--max-customers", "20", "--min_dod", "0.5", "--max_dod", "0.5",
+        "--validation-dods", "0.5", "--validation-seed", "20", "--val_size", "1",
+        "--epoch_size", "1", "--batch_size", "1", "--neighbors", "-1",
+    ])
+    np.random.seed(20)
+    train = make_training_dataset(problem, opts, epoch=0)
+    validation, = make_validation_datasets(problem, opts)
+
+    args = generate_data.parse_args([
+        "--problem", problem_name, flag, "--num-customers", "20",
+        "--num-samples", "1", "--dod", "0.5", "--seed", "20", "--output", str(tmp_path / "test.txt"),
+    ])
+    result = generate_data.generate(args)
+    metadata = json.loads(Path(result["metadata"]).read_text())
+    options = metadata["dataset_options"]
+    assert metadata["distribution"] == flag[2:]
+    assert options["n_subregions"] == 4
+    assert options["arrival_weights"] == [5, 1, 5, 1]
+    assert options["arrival_skews"] == ["early", "uniform", "late", "uniform"]
+    loaded = problem.make_dataset(filename=result["dataset"], **options)
+    assert (loaded[0]["arrival_times"] > 0).sum() == 10
+    for key, value in train[0].items():
+        torch.testing.assert_close(validation[0][key], value, rtol=0, atol=0)
+        torch.testing.assert_close(loaded[0][key], value, rtol=0, atol=0)
+
+
+def test_skew_preset_resume_and_explicit_generation_options(tmp_path):
+    (tmp_path / "args.json").write_text(json.dumps({"skew_spatio_temporal": True}))
+    resume = ["--resume", str(tmp_path / "epoch.pt")]
+    assert get_options(resume).arrival_weights == [5, 1, 5, 1]
+    uniform = get_options(resume + ["--n_subregions", "1"])
+    assert not uniform.skew_spatio_temporal and uniform.arrival_weights is None
+    with pytest.raises(SystemExit):
+        get_options(["--skew-spatio-temporal", "--arrival_weights", "1"])
+    with pytest.raises(SystemExit):
+        generate_data.parse_args(["--output", "test.txt", "--skew-spatio-temporal",
+                                  "--ortec-locations", "ortec.txt"])
 
 
 def generate(tmp_path, problem, dod=0.5, count=2, seed=20, name="data.txt"):
@@ -134,3 +181,87 @@ def test_generator_cli_writes_machine_readable_manifest(tmp_path):
     assert result["samples"] == 1
     assert Path(result["dataset"]).is_file()
     assert Path(result["metadata"]).is_file()
+
+
+@pytest.mark.parametrize("problem_name", PROBLEMS)
+def test_v2_matched_calls_and_customer_ids_across_dynamism(tmp_path, problem_name):
+    problem = load_problem(problem_name)
+    previous = None
+    for dod in (0, 0.05, 0.5, 1):
+        args = generate_data.parse_args([
+            "--skew-spatio-temporal-v2", "--problem", problem_name, "--num-customers", "20",
+            "--num-samples", "3", "--dod", str(dod), "--time-horizon", "10", "--seed", "41",
+            "--output", str(tmp_path / f"test-{dod}.txt"),
+        ])
+        result = generate_data.generate(args)
+        members = (result, result["shuffled_calls"])
+        datasets = []
+        for member, companion in zip(members, reversed(members)):
+            metadata = json.loads(Path(member["metadata"]).read_text())
+            assert metadata["customer_order"] == "randomized"
+            assert metadata["paired_dataset"]["sha256"] == companion["sha256"]
+            assert metadata["paired_dataset"]["filename"] == Path(companion["dataset"]).name
+            datasets.append(problem.make_dataset(filename=member["dataset"], **metadata["dataset_options"]))
+        for i, (base, control) in enumerate(zip(*datasets)):
+            fixed = {"all_nodes", "service_times", "distance_matrix", "graph", "demand"}
+            for key in fixed.intersection(base):
+                assert torch.equal(base[key], control[key])
+                if previous is not None:
+                    assert torch.equal(base[key], previous[i][key])
+            calls, shuffled = base["arrival_times"], control["arrival_times"]
+            assert torch.equal(calls.sort().values, shuffled.sort().values)
+            dynamic = calls > 0
+            assert dynamic.sum() == int(20 * dod)
+            assert torch.equal(dynamic, shuffled > 0)
+            if previous is not None:
+                retained = previous[i]["arrival_times"] > 0
+                assert torch.equal(calls[retained], previous[i]["arrival_times"][retained])
+            if dynamic.sum() <= 1:
+                assert torch.equal(calls, shuffled)
+            else:
+                assert not torch.equal(calls, shuffled)
+            if "window_starts" in base:
+                for key in ("window_starts", "window_ends"):
+                    assert torch.equal(base[key][~dynamic], control[key][~dynamic])
+                travel = base["distance_matrix"][0, dynamic] / base["speed"]
+                # The same closing-time uniform variate is scaled to each new feasible interval.
+                quantiles = []
+                for item in (base, control):
+                    opening = item["arrival_times"][dynamic] + travel
+                    torch.testing.assert_close(item["window_starts"][dynamic], opening, rtol=0, atol=.001)
+                    lower = opening + args.min_time_window
+                    upper = (opening + args.max_time_window).clamp(max=720)
+                    quantiles.append((item["window_ends"][dynamic] - lower) / (upper - lower))
+                torch.testing.assert_close(*quantiles, rtol=0, atol=.0001)
+            for item in (base, control):
+                actual = dataset_to_input(item, problem_name, "cpu")
+                tour, times = nearest_neighbour(problem, actual)
+                assert torch.equal(item["tour_nodes"], tour[0])
+                torch.testing.assert_close(item["visit_times"], times[0])
+        previous = datasets[0]
+
+
+def test_v2_preserves_an_existing_companion_and_replays_prefixes(tmp_path):
+    args = generate_data.parse_args(["--skew-spatio-temporal-v2", "--num-samples", "1",
+                                     "--output", str(tmp_path / "pair.txt")])
+    companion = tmp_path / "pair.shuffled-calls.txt"
+    companion.write_text("existing")
+    with pytest.raises(FileExistsError):
+        generate_data.generate(args)
+    assert not args.output.exists()
+    assert companion.read_text() == "existing"
+    args.output = tmp_path / "first.txt"
+    first = generate_data.generate(args)
+    args.num_samples = 2
+    args.output = tmp_path / "longer.txt"
+    longer = generate_data.generate(args)
+    for a, b in ((first, longer), (first["shuffled_calls"], longer["shuffled_calls"])):
+        assert Path(a["dataset"]).read_bytes() == Path(b["dataset"]).read_bytes().splitlines(keepends=True)[0]
+
+
+def test_v2_resume_and_explicit_legacy_override(tmp_path):
+    (tmp_path / "args.json").write_text(json.dumps({"skew_version": 2, "skew_spatio_temporal": True}))
+    resume = ["--resume", str(tmp_path / "epoch.pt")]
+    assert get_options(resume).skew_version == 2
+    assert get_options(resume + ["--skew-spatio-temporal"]).skew_version == 1
+    assert get_options(resume + ["--n_subregions", "1"]).skew_version is None

@@ -68,3 +68,20 @@ def test_generation_rejects_invalid_weights_and_skews():
             n_subregions=1,
             arrival_skews=["sometimes"],
         )
+
+
+def test_randomized_ids_keep_hotspot_timing_and_remove_quadrant_order():
+    from problems.location_generation import skew_spatio_temporal_options
+
+    blocks = [time_and_subregion_generation(50, **skew_spatio_temporal_options(),
+                                            randomize_customer_ids=True) for _ in range(200)]
+    locations, arrivals = (np.stack(values) for values in zip(*blocks))
+    southwest = (locations < .5).all(axis=2)
+    northeast = (locations > .5).all(axis=2)
+    for region in (southwest, northeast):
+        assert .39 < region.mean() < .45
+        # Both early and late IDs should sample the high-density quadrants.
+        assert .35 < region[:, :5].mean() < .49
+        assert .35 < region[:, -5:].mean() < .49
+    assert .85 < (arrivals[southwest] < 240).mean() < .93
+    assert .07 < (arrivals[northeast] < 240).mean() < .15

@@ -1,6 +1,10 @@
 """Generation settings shared by training, validation and rollout baselines."""
 
+from functools import lru_cache
+
 import numpy as np
+
+from problems.ortec_locations import apply_ortec_training_locations, load_ortec_locations
 
 
 def training_dataset_options(opts):
@@ -10,6 +14,7 @@ def training_dataset_options(opts):
         "speed": opts.speed, "time_horizon": opts.time_horizon,
         "time_horizon_per_customer": getattr(opts, "time_horizon_per_customer", None),
         "n_subregions": opts.n_subregions,
+        "randomize_customer_ids": getattr(opts, "skew_version", None) == 2,
         "arrival_weights": opts.arrival_weights, "arrival_skews": opts.arrival_skews,
         "neighbors": opts.neighbors, "knn_strat": opts.knn_strat,
         "service_times_mean": opts.stmean, "service_times_var": opts.stvar,
@@ -56,15 +61,27 @@ def training_epoch_seed(opts, epoch):
     return int(np.random.SeedSequence([seed, epoch]).generate_state(1)[0])
 
 
+@lru_cache(maxsize=4)
+def _ortec_training_pools(sources, dimension_scale):
+    return tuple(load_ortec_locations(source, dimension_scale)["coords"] for source in sources)
+
+
 def make_training_dataset(problem, opts, epoch):
     options = dict(batch_size=opts.batch_size, num_samples=opts.epoch_size,
                    **training_dataset_options(opts))
     seed = training_epoch_seed(opts, epoch)
     if seed is None:
-        return problem.make_dataset(**options)
-    random_state = np.random.get_state()
-    try:
-        np.random.seed(seed)
-        return problem.make_dataset(**options)
-    finally:
-        np.random.set_state(random_state)
+        dataset = problem.make_dataset(**options)
+    else:
+        random_state = np.random.get_state()
+        try:
+            np.random.seed(seed)
+            dataset = problem.make_dataset(**options)
+        finally:
+            np.random.set_state(random_state)
+    sources = getattr(opts, 'ortec_training_locations', None)
+    if sources:
+        pools = _ortec_training_pools(tuple(sources), opts.dimension_scale)
+        geography_seed = seed if seed is not None else np.random.randint(0, 2**32, dtype=np.uint32)
+        apply_ortec_training_locations(dataset, pools, geography_seed)
+    return dataset

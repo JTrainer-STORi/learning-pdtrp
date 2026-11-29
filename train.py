@@ -1,6 +1,7 @@
 import os
 import csv
 import json
+import shutil
 import time
 from itertools import islice
 from tqdm import tqdm
@@ -317,7 +318,8 @@ def train_epoch(model, optimizer, baseline, lr_scheduler, epoch, val_datasets, p
         )
     checkpoint_seconds = time.time() - phase_started
 
-    should_validate = should_run_periodic(
+    save_validation_milestone = epoch + 1 in getattr(opts, 'best_validation_milestones', ())
+    should_validate = save_validation_milestone or should_run_periodic(
         epoch, opts.val_every, opts.epoch_start, opts.n_epochs
     )
     if not should_validate:
@@ -396,6 +398,16 @@ def train_epoch(model, optimizer, baseline, lr_scheduler, epoch, val_datasets, p
     if getattr(opts, 'save_best_validation', False) and should_validate:
         phase_started = time.time()
         save_best_validation(model, epoch, metrics, opts)
+        if save_validation_milestone:
+            stem = f'best-validation-through-{epoch + 1}'
+            with open(os.path.join(opts.save_dir, 'best-validation.json')) as handle:
+                selection = json.load(handle)
+            shutil.copyfile(os.path.join(opts.save_dir, selection['checkpoint']),
+                            os.path.join(opts.save_dir, f'{stem}.pth'))
+            selection['checkpoint'] = f'{stem}.pth'
+            with open(os.path.join(opts.save_dir, f'{stem}.json'), 'w') as handle:
+                json.dump(selection, handle, indent=2)
+                handle.write('\n')
         metrics['checkpoint_seconds'] += time.time() - phase_started
     phase_started = time.time()
     baseline.epoch_callback(model, epoch)

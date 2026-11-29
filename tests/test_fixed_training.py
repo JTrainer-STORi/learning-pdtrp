@@ -110,8 +110,9 @@ def test_specialist_training_selects_and_loads_checkpoint_using_one_validation_d
         '--time-horizon-per-customer', '.2', '--training-data-seed', '0',
         '--n_epochs', '2', '--epoch_size', '4', '--batch_size', '2',
         '--rollout_size', '4', '--rollout_batch_size', '2', '--val_size', '2',
-        '--val_batch_size', '1', '--val_every', '1', '--checkpoint_epochs', '1',
-        '--save-best-validation', '--embedding_dim', '16', '--hidden_dim', '16',
+        '--val_batch_size', '1', '--val_every', '2', '--checkpoint_epochs', '1',
+        '--save-best-validation', '--best-validation-milestones', '1', '2',
+        '--embedding_dim', '16', '--hidden_dim', '16',
         '--n_heads', '2', '--n_encode_layers', '1', '--model', 'dattention',
         '--gated', '--learn_norm', '--normalization', 'batch', '--neighbors', '.2',
         '--knn_strat', 'percentage', '--use_time_feature', '--scale_times', '--use_arrival_times',
@@ -130,6 +131,12 @@ def test_specialist_training_selects_and_loads_checkpoint_using_one_validation_d
         assert selected['epoch'] == int(expected['epoch'])
         assert selected['mean_validation_objective'] == pytest.approx(float(expected['val1_objective']))
         assert list(selected['validation_objectives']) == ['val1_objective']
+        first = json.loads((folder / 'best-validation-through-1.json').read_text())
+        last = json.loads((folder / 'best-validation-through-2.json').read_text())
+        assert first['epoch'] == 0 and first['mean_validation_objective'] == float(history[0]['val1_objective'])
+        assert last['epoch'] == selected['epoch']
+        assert (folder / last['checkpoint']).read_bytes() == (folder / selected['checkpoint']).read_bytes()
+        assert (folder / first['checkpoint']).is_file()
         model, args = load_model(str(folder / 'best-validation.pth'))
         assert args['validation_dods'] == [.5] and not args['use_arrival_lstm']
         model.eval()

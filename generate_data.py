@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Generate synthetic benchmarks with uniform or normalized ORTEC locations."""
+"""Generate uniform, skewed spatio-temporal or normalized ORTEC-location benchmarks."""
 
 import argparse
 import contextlib
@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from evaluate_model_free import nearest_neighbour
+from problems.location_generation import add_skew_presets, skew_spatio_temporal_options
 from problems.time_windows import add_time_window_arguments, validate_time_window_arguments
 from problems.size_conventions import CUSTOMER_SIZE_CONVENTION
 from problems.ortec_locations import load_ortec_locations, make_ortec_location_dataset
@@ -33,7 +34,9 @@ def parse_args(argv=None):
     parser.add_argument("--dod", type=float, default=0.5, help="Dynamic fraction, floored to an integer customer count")
     parser.add_argument("--seed", type=int, default=20)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
+    locations = parser.add_mutually_exclusive_group()
+    add_skew_presets(locations)
+    locations.add_argument(
         "--ortec-locations", type=Path,
         help="Use only this ORTEC file's normalized coordinates, with synthetic timings and Euclidean travel",
     )
@@ -74,22 +77,30 @@ def parse_args(argv=None):
     return args
 
 
-def generate(args):
-    output = args.output
-    metadata_path = output.with_suffix(output.suffix + ".json")
-    if output.exists() or metadata_path.exists():
-        raise FileExistsError(f"Dataset or metadata already exists: {output}")
+def build_benchmark(args, shuffled_calls=False):
+    # Replaying the base stream keeps attributes and time-window draws paired.
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     problem = load_problem(args.problem)
     options = dict(
         min_customers=args.num_customers, max_customers=args.num_customers,
         min_dod=args.dod, max_dod=args.dod, batch_size=1, num_samples=args.num_samples,
-        n_subregions=1, arrival_weights=[1], arrival_skews=["uniform"],
         speed=args.speed, time_horizon=args.time_horizon, dimension_scale=args.dimension_scale,
         service_times_mean=args.service_times_mean, service_times_var=args.service_times_var,
         neighbors=-1, knn_strat="fixed", latest_end=args.latest_end,
     )
+    if args.skew_version is not None:
+        distribution = "skew-spatio-temporal"
+        options.update(skew_spatio_temporal_options())
+        if args.skew_version == 2:
+            distribution = "skew-spatio-temporal-v2"
+            options["randomize_customer_ids"] = True
+        if shuffled_calls:
+            distribution += "-shuffled-calls"
+            options["shuffled_call_seed"] = args.seed
+    else:
+        distribution = "uniform-uniform" if args.ortec_locations is None else "ortec-locations-uniform"
+        options.update(n_subregions=1, arrival_weights=[1], arrival_skews=["uniform"])
     if args.problem in ("pdctrp", "pdctrptw"):
         options.update(vehicle_capacity=args.vehicle_capacity,
                        min_trips_required_lb=args.min_trips_required,
@@ -133,8 +144,8 @@ def generate(args):
     dynamic_count = int(args.dod * args.num_customers)
     metadata = {
         "schema_version": 3, "size_convention": CUSTOMER_SIZE_CONVENTION,
-        "customer_order": "sampling_order",
-        "distribution": "uniform-uniform" if locations is None else "ortec-locations-uniform",
+        "customer_order": "randomized" if args.skew_version == 2 else "sampling_order",
+        "distribution": distribution,
         "problem": args.problem,
         "seed": args.seed, "num_samples": len(dataset), "num_nodes_including_depot": args.num_nodes,
         "num_customers": args.num_customers, "dynamic_customers": dynamic_count,
@@ -155,14 +166,42 @@ def generate(args):
         })
         name = "problems/ortec_locations.py"
         metadata["source_sha256"][name] = hashlib.sha256((source_root / name).read_bytes()).hexdigest()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open("x") as handle:
-        handle.write(payload)
-    with metadata_path.open("x") as handle:
-        json.dump(metadata, handle, indent=2)
-        handle.write("\n")
-    return {"dataset": str(output), "metadata": str(metadata_path),
-            "samples": len(dataset), "sha256": metadata["sha256"]}
+    return payload, metadata
+
+
+def generate(args):
+    outputs = [args.output]
+    if args.skew_version == 2:
+        outputs.append(args.output.with_name(f"{args.output.stem}.shuffled-calls{args.output.suffix}"))
+    metadata_paths = [path.with_suffix(path.suffix + ".json") for path in outputs]
+    for path in outputs + metadata_paths:
+        if path.exists():
+            raise FileExistsError(f"Dataset or metadata already exists: {path}")
+
+    benchmarks = [build_benchmark(args, shuffled_calls=(i == 1)) for i in range(len(outputs))]
+    if len(outputs) == 2:
+        for i, (_, metadata) in enumerate(benchmarks):
+            metadata["paired_dataset"] = {
+                "filename": outputs[1 - i].name, "sha256": benchmarks[1 - i][1]["sha256"],
+                "row_matching": "same_zero_based_index",
+            }
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    manifests = []
+    # Exclusive creation prevents competing jobs from overwriting one another.
+    # Roll back files created by this invocation if the pair cannot be completed.
+    with contextlib.ExitStack() as rollback:
+        for (payload, metadata), output, sidecar in zip(benchmarks, outputs, metadata_paths):
+            for path, content in ((output, payload), (sidecar, json.dumps(metadata, indent=2) + "\n")):
+                with path.open("x") as handle:
+                    rollback.callback(path.unlink, missing_ok=True)
+                    handle.write(content)
+            manifests.append(dict(dataset=str(output), metadata=str(sidecar),
+                                  samples=metadata["num_samples"], sha256=metadata["sha256"]))
+        rollback.pop_all()
+    if len(manifests) == 2:
+        manifests[0]["shuffled_calls"] = manifests[1]
+    return manifests[0]
 
 
 def main(argv=None):

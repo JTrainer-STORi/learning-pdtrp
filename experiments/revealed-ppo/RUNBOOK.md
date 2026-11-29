@@ -4,6 +4,70 @@ The primary comparison is the difference in online greedy route cost between two
 
 Both arms use 50 customers, uniform training locations, DoD 0.2–0.8, a 10-hour call horizon, wide windows, 200 epochs of 12,800 instances, batch size 256, Adam at 0.0001, and four PPO passes. The objective is distance plus total service-start lateness. Both use the existing batched full-graph greedy **training baseline** for their advantage estimates. This holds the baseline procedure fixed while changing the information available to the actor. Recursive greedy validation selects the lowest equally weighted mean on fixed validation sets at DoD 0.2, 0.5 and 0.8, every two epochs and at the final epoch.
 
+## Uniform versus skewed training at 50 customers
+
+The 24 tasks train PDTRP, PDCTRP, PDTRPTW and PDCTRPTW from scratch, with three paired seeds per problem and training distribution. One arm trains on uniform locations and call times. The other uses `--skew-spatio-temporal-v2`, with unequal quadrant densities, early and late call patterns, and randomized customer IDs.
+
+Both arms train for 200 epochs with raw decoder scores, revealed PPO, the current revealed greedy baseline, 12,800 instances per epoch and four PPO passes. All actors receive time and arrival features. The time-window variants use wide windows, distance plus lateness, deadline slack, and their supported action lookahead.
+
+Each pair uses the same six validation files, with 64 routes per combination of uniform or skewed training distribution and DoD 0.2, 0.5 or 0.8. Those files use seed `26415`. The launcher preserves the best checkpoint through each of 100, 140 and 200 completed epochs, selected by mean validation cost.
+
+The test set uses seed `26414` and contains 100 routes per problem, location family and DoD. Each checkpoint runs once on a single CPU thread with greedy dispatch. The test families are uniform, skewed, skewed with dynamic calls shuffled within each instance, and ORTEC-derived locations. The shuffled test keeps customer positions and the set of call times and breaks their association. The log and `cpu.txt` identify the machine used for timing.
+
+Sync the updated checkout and upload the prepared data from the local repository. [HEC login details](https://lancaster-hec.readthedocs.io/en/latest/login.html)
+
+```bash
+scp -r artifacts/revealed-ppo/data/main-table-26414 trainer1@wayland-2022.hec.lancaster.ac.uk:
+```
+
+From your HEC home directory, stage the data and submit one array. Each task requests one GPU by count on `astro`. [HEC GPU guide](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp -R main-table-26414 "$global_storage/learning-pdtrp/artifacts/revealed-ppo/data/"
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/revealed-ppo-main-table.sh" .
+sbatch revealed-ppo-main-table.sh
+```
+
+Logs appear in `~/revealed-main.ARRAY_ID_TASK.out`. Results are under `artifacts/revealed-ppo/main-table/ARRAY_ID/PROBLEM/TRAINING_FAMILY/seed-SEED/` in the HEC checkout. After the array completes, replace `ARRAY_ID` with the job number to write `metrics.csv` and `paired.csv` in the array results directory.
+
+```bash
+module add miniforge
+cd "$global_storage/learning-pdtrp"
+.venv/bin/python experiments/revealed-ppo/summarize_main_table.py artifacts/revealed-ppo/main-table/ARRAY_ID
+```
+
+`paired.csv` gives skew-trained minus uniform-trained cost on identical instances at each budget. Look at the skewed and shuffled-call tests together. A smaller gain after shuffling is evidence that the intact call pattern contributed to the advantage. Uniform and ORTEC test results measure transfer. `metrics.csv` also reports distance, lateness, p99 cost and p95 CPU decision latency.
+
+### Add the ORTEC-trained arm
+
+The separate 12-task array trains one policy from scratch for each problem and seed in the 50-customer study. It uses the same 200 epochs, common validation files, checkpoint budgets and test routes. Each training instance samples a source uniformly from ten public ORTEC maps, then samples 50 distinct customer locations on that map and retains its depot. Training uses Euclidean distances and synthetic calls, service durations and demands, as in the uniform arm. Window openings and closings follow the same synthetic rules at the new locations.
+
+The ORTEC test source is `00c5356f`. All ten training files have distinct source identities and zero exact coordinate overlap with that file. The training bundle records the file hashes, original source links, and CC BY-NC 4.0 attribution. [ORTEC competition sources and license](https://github.com/ortec/euro-neurips-vrp-2022-quickstart/tree/main/instances)
+
+Sync the updated checkout. Upload the prepared source bundle from the local repository. [HEC login details](https://lancaster-hec.readthedocs.io/en/latest/login.html)
+
+```bash
+scp -r artifacts/revealed-ppo/data/ortec-training-sources trainer1@wayland-2022.hec.lancaster.ac.uk:
+```
+
+From your HEC home directory, stage the sources next to the existing `main-table-26414` bundle and submit the ORTEC array. [HEC GPU guide](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp -R ortec-training-sources "$global_storage/learning-pdtrp/artifacts/revealed-ppo/data/"
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/revealed-ppo-main-table-ortec.sh" .
+sbatch revealed-ppo-main-table-ortec.sh
+```
+
+Logs appear in `~/revealed-ortec.ARRAY_ID_TASK.out`. The new array writes under `artifacts/revealed-ppo/main-table/ORTEC_ARRAY_ID/PROBLEM/ortec-locations/seed-SEED/`. After both arrays finish, replace the two array IDs in the report command. The report checks that all arms used the same validation and test inputs, then writes three-arm `metrics.csv` and `paired.csv` in the ORTEC array directory.
+
+```bash
+module add miniforge
+cd "$global_storage/learning-pdtrp"
+.venv/bin/python experiments/revealed-ppo/summarize_main_table.py \
+    artifacts/revealed-ppo/main-table/MAIN_ARRAY_ID \
+    --ortec-array artifacts/revealed-ppo/main-table/ORTEC_ARRAY_ID
+```
+
 ## Fine-tune with more weight on lateness
 
 Array tasks 0–2 train with `distance + lateness`. Tasks 3–5 train with `distance + 2 × lateness`. Each pair restores the same seed's actor, Adam state and saved RNG state from `continuation/26517908/seed-SEED/models/*/*/epoch-99.pt`. Both arms run epochs 100–139 with raw decoder scores and the current revealed greedy baseline. The same training weight applies to the sampled and baseline routes in each arm.

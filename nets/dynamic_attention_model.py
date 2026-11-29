@@ -982,7 +982,10 @@ class DynamicAttentionModel(nn.Module):
             )
         if self.use_arrival_times:        
             if self.scale_times:
-                arrival_times = scale_time(input['arrival_times'][:, 1:, None], (input['time_horizon'][0]+input['latest_end'][0]))    
+                time_horizon = input['time_horizon'][0]
+                if 'latest_end' in input:
+                    time_horizon = time_horizon + input['latest_end'][0]
+                arrival_times = scale_time(input['arrival_times'][:, 1:, None], time_horizon)
             else:
                 arrival_times = input['arrival_times'][:, 1:, None]    
             if self.functional_time_encoding:

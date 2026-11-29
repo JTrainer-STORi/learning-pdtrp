@@ -12,9 +12,11 @@ import evaluate_msa_ortools as msa
 import evaluate_online_ortools as online
 import generate_data
 import comparison_jobs as jobs
+from options import get_options
 from problems.ortec_locations import load_ortec_locations
 from utils import load_problem
 from utils.data_utils import dataset_to_input
+from utils.training_data import make_training_dataset, make_validation_datasets
 
 
 PROBLEMS = ("pdtrp", "pdctrp", "pdtrptw", "pdctrptw")
@@ -64,6 +66,45 @@ def test_source_map_is_normalized_once_with_one_scale_factor(source):
     larger = load_ortec_locations(source, 2)
     np.testing.assert_allclose(larger["coords"], 2 * coords)
     np.testing.assert_allclose(larger["distance"], 2 * pool["distance"])
+
+
+@pytest.mark.parametrize("problem_name", PROBLEMS)
+def test_ortec_training_geography_preserves_synthetic_dynamics(tmp_path, source, problem_name):
+    # A second map has a different normalized depot and coordinate pool.
+    before, rows = source.read_text().split("NODE_COORD_SECTION\n", 1)
+    coordinates, after = rows.split("DEMAND_SECTION\n", 1)
+    rotated = "\n".join(f"{node} {y} {x}" for node, x, y in
+                        (row.split() for row in coordinates.splitlines()))
+    other = tmp_path / "rotated.vrp"
+    other.write_text(f"{before}NODE_COORD_SECTION\n{rotated}\nDEMAND_SECTION\n{after}")
+    pools = [load_ortec_locations(path)["coords"] for path in (source, other)]
+    argv = ["--problem", problem_name, "--min-customers", "8", "--max-customers", "8",
+            "--training-data-seed", "9", "--epoch_size", "6", "--batch_size", "2", "--val_size", "1",
+            "--validation-dods", ".5", "--time-horizon-per-customer", "1.25"]
+    uniform = get_options(argv)
+    ortec = get_options(argv + ["--ortec-training-locations", str(source), str(other)])
+    problem = load_problem(problem_name)
+    baseline = make_training_dataset(problem, uniform, epoch=0)
+    replaced = make_training_dataset(problem, ortec, epoch=0)
+    repeated = make_training_dataset(problem, ortec, epoch=0)
+    depots = set()
+    for a, b, c in zip(baseline, replaced, repeated, strict=True):
+        depots.add(tuple(b["all_nodes"][0].tolist()))
+        pool, = [p for p in pools if np.allclose(p[0], b["all_nodes"][0])]
+        assert all(np.isclose(node, pool).all(axis=1).any() for node in b["all_nodes"].numpy())
+        torch.testing.assert_close(b["distance_matrix"], torch.cdist(b["all_nodes"], b["all_nodes"]))
+        for key in ("arrival_times", "service_times", "demand", "time_horizon"):
+            if key in a:
+                torch.testing.assert_close(a[key], b[key], rtol=0, atol=0)
+        for key in b:
+            torch.testing.assert_close(b[key], c[key], rtol=0, atol=0)
+        if "window_starts" in b:
+            dynamic = b["arrival_times"] > 0
+            starts = b["arrival_times"] + b["distance_matrix"][0] / b["speed"]
+            torch.testing.assert_close(b["window_starts"][dynamic], starts[dynamic], atol=.0011, rtol=0)
+    assert len(depots) == 2
+    for a, b in zip(make_validation_datasets(problem, uniform), make_validation_datasets(problem, ortec), strict=True):
+        torch.testing.assert_close(a[0], b[0], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("problem", PROBLEMS)

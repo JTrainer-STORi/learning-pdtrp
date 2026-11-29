@@ -10,7 +10,7 @@ import numpy as np
 from problems.pdtrp.state_pdtrp import StatePDTRP
 
 from problems.utils import nearest_neighbor_graph, sample_lognorm, subsample_ortec 
-from problems.location_generation import time_and_subregion_generation
+from problems.location_generation import assign_request_times, time_and_subregion_generation
 
 class PDTRP(object):
     """
@@ -135,7 +135,7 @@ class PDTRP(object):
     #def generate_scenarios(existing_input, num_scenarios):
     
 class PDTRPDataset(Dataset):
-    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=None, theta=None, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, min_customers=None, max_customers=None, time_horizon_per_customer=None):
+    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=None, theta=None, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, min_customers=None, max_customers=None, time_horizon_per_customer=None, randomize_customer_ids=False, shuffled_call_seed=None):
         """
         Use this function for either loading a dataset from a file or generating a new dataset.
 
@@ -187,6 +187,7 @@ class PDTRPDataset(Dataset):
         self.offset = offset
         self.arrival_weights = arrival_weights
         self.arrival_skews = arrival_skews
+        shuffle_rng = np.random.default_rng(shuffled_call_seed) if shuffled_call_seed is not None else None
         self.speed = speed / 60.0  # Convert speed to units/minute
         self.use_ortec = use_ortec
         self.reaction_time = reaction_time
@@ -281,7 +282,11 @@ class PDTRPDataset(Dataset):
                 all_nodes = []
                 arrival_times = []
                 for _ in range(batch_size):
-                    batch_nodes, batch_arrival_times = time_and_subregion_generation(n_total=n_total, n_subregions=self.n_subregions, arrival_weights=self.arrival_weights, arrival_skews=self.arrival_skews, time_horizon=batch_horizon, dimension_scale=self.dimension_scale)
+                    batch_nodes, batch_arrival_times = time_and_subregion_generation(
+                        n_total=n_total, n_subregions=self.n_subregions, arrival_weights=self.arrival_weights,
+                        arrival_skews=self.arrival_skews, time_horizon=batch_horizon,
+                        dimension_scale=self.dimension_scale, randomize_customer_ids=randomize_customer_ids,
+                    )
                     all_nodes.append(batch_nodes)
                     arrival_times.append(batch_arrival_times)
                 # step 4: Generate customer service times
@@ -293,7 +298,7 @@ class PDTRPDataset(Dataset):
                 adv_indices = [np.random.choice(n_total, n_adv[i], replace=False) for i in range(batch_size)]
                 # step 7: set the arrival times of the advanced request customers to be 0
                 for i in range(batch_size):
-                    arrival_times[i][adv_indices[i]] = 0
+                    assign_request_times(arrival_times[i], adv_indices[i], shuffle_rng)
                 # Keep customer indices fixed when only dynamism changes.
                 # step 9: Prepend the depot to the customers
                 depot = self.dimension_scale / 2

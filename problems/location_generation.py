@@ -2,6 +2,27 @@
 
 import numpy as np
 
+
+def add_skew_presets(group):
+    group.add_argument("--skew-spatio-temporal", dest="skew_version", action="store_const",
+                       const=1, help="Historical four-quadrant preset with quadrant-ordered customer IDs")
+    group.add_argument("--skew-spatio-temporal-v2", dest="skew_version", action="store_const",
+                       const=2, help="Same four-quadrant distribution with randomized customer IDs")
+
+
+def assign_request_times(calls, advance_indices, shuffle_rng):
+    calls[advance_indices] = 0
+    if shuffle_rng is not None:
+        dynamic = calls > 0
+        calls[dynamic] = shuffle_rng.permutation(calls[dynamic])
+
+
+def skew_spatio_temporal_options():
+    """Historical 2×2 grid in lower-left, lower-right, upper-right, upper-left order."""
+    return dict(n_subregions=4, arrival_weights=[5, 1, 5, 1],
+                arrival_skews=["early", "uniform", "late", "uniform"])
+
+
 def _validate_generation_args(n_total, n_subregions, arrival_weights, arrival_skews=None):
     if n_total < 0:
         raise ValueError("n_total must be non-negative")
@@ -89,7 +110,8 @@ def time_and_subregion_generation(n_total: int = 40,
                          arrival_weights: list = None,
                          arrival_skews: list = None,
                          time_horizon: float = 480.0,
-                         dimension_scale: float = 1.0
+                         dimension_scale: float = 1.0,
+                         randomize_customer_ids: bool = False
                          ):
     """
     This function is designed to generate customer locations and arrival_times in a manner such that it is possible to have spatially and temportally dependent arrivals. The subregion weight dictates which subregion is more likely to have customers, while the subregion skew dictates how the arrival times are distributed within that subregion.
@@ -117,12 +139,17 @@ def time_and_subregion_generation(n_total: int = 40,
     else:
         arrival_weights = np.array(arrival_weights)/np.sum(arrival_weights)
 
-    while not np.sum(n_imm) == n_total:
-        for j in range(n_subregions):
-            exp_n_imm_j = arrival_weights[j] * n_total
-            arrival_rate = exp_n_imm_j
-            n_imm[j] = np.random.poisson(arrival_rate)
-    
+    if randomize_customer_ids:
+        # Independent Poisson counts conditioned on their sum have this exact law.
+        n_imm = np.random.multinomial(n_total, arrival_weights)
+    else:
+        # Retain the historical draw sequence for existing seeds.
+        while not np.sum(n_imm) == n_total:
+            for j in range(n_subregions):
+                exp_n_imm_j = arrival_weights[j] * n_total
+                arrival_rate = exp_n_imm_j
+                n_imm[j] = np.random.poisson(arrival_rate)
+
     customer_locations = []
     arrival_times = []
 
@@ -168,4 +195,9 @@ def time_and_subregion_generation(n_total: int = 40,
 
         customer_locations.append(np.column_stack((x_coords, y_coords)))
 
-    return np.concatenate(customer_locations), np.concatenate(arrival_times)
+    nodes = np.concatenate(customer_locations)
+    calls = np.concatenate(arrival_times)
+    if randomize_customer_ids:
+        order = np.random.permutation(n_total)
+        return nodes[order], calls[order]
+    return nodes, calls
