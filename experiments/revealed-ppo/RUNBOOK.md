@@ -117,6 +117,55 @@ The first array covers the 12 skewed and shuffled-call cells. Each task uses the
 
 The skewed results go under `artifacts/revealed-ppo/skew-baselines/ARRAY_ID/oracle-online-seeded/`. The seed-20 results go under `results/oracle-online-seeded/ARRAY_ID/`. The new columns in `samples.csv` give the online seed source, its distance, distance saved and the source of the final route. A zero saving means the oracle matched the best online result supplied for that instance.
 
+## PPO-MSA on CPU and GPU
+
+Each array has 288 tasks covering all 24 uniform-trained and skew-trained
+checkpoints from job `26538350`. Each checkpoint uses the validation winner
+through 200 epochs and runs on its problem's 12 seed-`26414` test files.
+These cover uniform, intact skewed, shuffled skewed and ORTEC locations
+at DoDs 0.2, 0.5 and 0.8. Each task evaluates all 100 instances at five and ten
+scenarios, with scenario seed 0. CPU and GPU use the same inputs and one CPU
+thread for scenario sampling. The GPU task uses one L40 or L40S for batched
+policy inference and simulation.
+
+The checkpoint supplies up to two ranked feasible customers plus a depot
+return when legal. Each scenario votes for the first action with the lowest
+cost under its greedy PPO completion. The simulator starts each branch at
+the observed time, position and load. It reveals sampled requests as their
+calls occur and uses sampled service durations in planning. Scenario priors
+follow each test family. Both jobs verify the checkpoint, dataset and ORTEC
+source hashes.
+
+After syncing the checkout to HEC, run from your HEC home directory.
+[Lancaster job arrays](https://lancaster-hec.readthedocs.io/en/latest/jobarrays.html)
+· [Lancaster GPU jobs](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo"/hec-ppo-msa-{cpu,gpu}.sh .
+sbatch hec-ppo-msa-cpu.sh
+sbatch hec-ppo-msa-gpu.sh
+```
+
+Results are under `artifacts/revealed-ppo/ppo-msa/ARRAY_ID/DEVICE/` in the HEC
+checkout, where `DEVICE` is `cpu` or `cuda`. Each scenario-count directory
+contains per-route results in `samples.csv` and a `summary.json` written
+after all 100 routes finish. Route times include scenario sampling, tensor
+transfers, inference and simulator execution, with CUDA synchronized at the
+route boundaries. Checkpoint loading and the initial dataset file read are
+outside the timer.
+
+After both arrays complete, substitute their Slurm job IDs in this command
+from the HEC checkout. It writes `cpu-gpu-timing.csv` beside the GPU array's
+`cuda` directory and prints pooled speedups by scenario count and GPU model.
+The CSV includes objectives and branch counts to expose CPU/GPU differences
+in the routes actually taken.
+
+```bash
+.venv/bin/python experiments/revealed-ppo/summarize_ppo_msa_timing.py \
+    artifacts/revealed-ppo/ppo-msa/CPU_ARRAY_ID/cpu \
+    artifacts/revealed-ppo/ppo-msa/GPU_ARRAY_ID/cuda
+```
+
 ## Fine-tune with more weight on lateness
 
 Array tasks 0–2 train with `distance + lateness`. Tasks 3–5 train with `distance + 2 × lateness`. Each pair restores the same seed's actor, Adam state and saved RNG state from `continuation/26517908/seed-SEED/models/*/*/epoch-99.pt`. Both arms run epochs 100–139 with raw decoder scores and the current revealed greedy baseline. The same training weight applies to the sampled and baseline routes in each arm.

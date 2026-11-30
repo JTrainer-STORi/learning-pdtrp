@@ -696,6 +696,7 @@ def make_scenario(
     *,
     shuffled_calls=False,
     skew_v2=False,
+    include_coordinates=False,
 ):
     service_mean, service_std = service_time_parameters(actual)
     if ortec is not None:
@@ -849,7 +850,7 @@ def make_scenario(
         scenario_distance = ortec["distance"][np.ix_(source_ids, source_ids)]
     else:
         scenario_distance = torch.cdist(coordinates, coordinates).numpy()
-    return {
+    scenario = {
         "distance": scenario_distance,
         "service": torch.stack(service).numpy(),
         "arrival_times": np.asarray(arrivals),
@@ -863,6 +864,9 @@ def make_scenario(
         "gamma": float(actual["gamma"].item()) if problem_name in TW_PROBLEMS else 0.0,
         "theta": float(actual["theta"].item()) if problem_name in TW_PROBLEMS else 1.0,
     }
+    if include_coordinates:
+        scenario["coordinates"] = coordinates
+    return scenario
 
 
 def resolve_worker_count(workers, scenarios=None):
