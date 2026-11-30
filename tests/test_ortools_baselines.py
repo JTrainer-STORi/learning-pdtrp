@@ -74,6 +74,82 @@ def test_zero_arrival_solver_objective_matches_asymmetric_tour_score(problem):
     assert isinstance(details["solver_status"], int)
 
 
+@pytest.mark.parametrize("problem", (PDTRP, PDCTRP))
+def test_distance_oracle_disallows_voluntary_waits_throughout_route(problem, monkeypatch):
+    from ortools.constraint_solver import pywrapcp
+
+    actual = actual_input([
+        [0.0, 1.0, 9.0, 9.0],
+        [9.0, 0.0, 5.0, 1.0],
+        [1.0, 9.0, 0.0, 5.0],
+        [1.0, 9.0, 1.0, 0.0],
+    ])
+    actual["arrival_times"] = torch.tensor([[0.0, 10.0, 11.0, 100.0]])
+    scenario = baselines.scenario_from_nodes(problem.NAME, actual, 0, [1, 2, 3], 0.0, 9)
+    node1, node2, node3 = (scenario["mapping"].index(node) for node in (1, 2, 3))
+    original_read = pywrapcp.RoutingModel.ReadAssignmentFromRoutes
+
+    def check_illegal_orders(routing, routes, ignore_inactive):
+        assert original_read(routing, [[node3, node1, node2]], ignore_inactive) is None
+        assert original_read(routing, [[node1, node3, node2]], ignore_inactive) is None
+        return original_read(routing, routes, ignore_inactive)
+
+    monkeypatch.setattr(pywrapcp.RoutingModel, "ReadAssignmentFromRoutes", check_illegal_orders)
+    args = SimpleNamespace(problem=problem.NAME, max_trips=9, static_time_ms=100,
+                           static_no_improvement_ms=None)
+    value, _, tour, details = clairvoyant.evaluate_static(args, problem, actual, return_details=True)
+
+    # Wait for the first call, reveal customer 2 exactly at the first service
+    # completion, then wait again only after the revealed queue is empty.
+    assert tour == [0, 1, 2, 3]
+    assert value == pytest.approx(12.0)
+    assert details["solver_objective"] == pytest.approx(value)
+    assert details["wait_policy"] == "forced_wait_only"
+
+
+def test_distance_oracle_allows_reload_after_forced_wait():
+    actual = actual_input()
+    actual["arrival_times"] = torch.tensor([[0.0, 0.0, 15.0]])
+    actual["demand"] = torch.tensor([[0.0, 0.6, 0.6]])
+    actual["service_times"][0, 0] = 2.0
+    args = SimpleNamespace(problem=PDCTRP.NAME, max_trips=9, static_time_ms=100,
+                           static_no_improvement_ms=None)
+    value, _, tour, details = clairvoyant.evaluate_static(args, PDCTRP, actual, return_details=True)
+
+    assert tour == [0, 1, 0, 2]
+    assert details["solver_objective"] == pytest.approx(value)
+
+
+@pytest.mark.parametrize("solver_returns_route", [True, False])
+def test_distance_oracle_keeps_best_online_route_when_search_does_not_beat_it(
+    monkeypatch, solver_returns_route,
+):
+    actual = actual_input([[0.0, 2.0, 1.0], [4.0, 0.0, 1.0], [1.0, 5.0, 0.0]])
+
+    def solve(scenario, *args, **kwargs):
+        assert scenario["forced_wait_seeds"] == {
+            "online_ortools": [1, 2], "nearest_feasible_dispatch": [2, 1],
+        }
+        return {
+            "route": [2, 1] if solver_returns_route else [],
+            "solver_objective": 10.0 if solver_returns_route else None,
+            "termination_reason": "time_limit" if solver_returns_route else "no_feasible_solution",
+        }
+
+    monkeypatch.setattr(clairvoyant, "solve_scenario", solve)
+    args = SimpleNamespace(problem=PDTRP.NAME, max_trips=9, static_time_ms=10,
+                           static_no_improvement_ms=None)
+    value, _, tour, details = clairvoyant.evaluate_static(
+        args, PDTRP, actual, online_seeds=[("slow", 10.0, [0, 2, 1]), ("fast", 4.0, [0, 1, 2])],
+        return_details=True,
+    )
+
+    assert tour == [0, 1, 2]
+    assert value == 4.0
+    assert details["online_seed_source"] == "fast"
+    assert details["route_source"] == "online_ortools"
+
+
 @pytest.mark.parametrize("problem", TW_PROBLEMS)
 def test_oracle_waits_for_revelation_before_travelling_to_customer(problem):
     actual = actual_input()

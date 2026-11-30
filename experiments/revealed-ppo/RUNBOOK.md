@@ -83,6 +83,8 @@ The six CPU arrays use the existing `main-table-26414` bundle. Each array has 24
 
 Online OR-Tools replans from revealed requests, using the three-minute service prior mean. MSA uses seed 0 and samples service durations and future requests. Its intact scenarios use the skew-v2 prior. Its shuffled-call scenarios use the same spatial prior and shuffle simulated dynamic call times before determining which requests are still in the future. The clairvoyant oracle sees all requests and their realized service durations.
 
+For PDTRP and PDCTRP, the clairvoyant oracle minimizes distance and obeys the simulator's dispatch rule throughout the route. It waits for the next call only when no revealed requests remain unserved. PDCTRP can also choose a legal depot return. New results identify this rule as `static_wait_policy: forced_wait_only` in `summary.json`. The evaluator checks the solved route in the simulator. A row with `simulator_seed_fallback` reports the simulator-feasible initial route when the integer model and simulator disagree.
+
 After syncing, submit from your HEC home directory. The online and oracle jobs each use one core on `serial`. MSA uses one worker per scenario, plus one parent core, on `parallel`. The four MSA arrays together use at most 308 cores with the supplied throttles. [HEC serial jobs](https://lancaster-hec.readthedocs.io/en/latest/submit.html) · [HEC parallel jobs](https://lancaster-hec.readthedocs.io/en/latest/parallel.html)
 
 ```bash
@@ -96,6 +98,24 @@ sbatch revealed-ppo-skew-msa-k10-5s.sh
 ```
 
 Logs are in `~/skew-METHOD.ARRAY_ID_TASK.out`. Results go to `artifacts/revealed-ppo/skew-baselines/ARRAY_ID/METHOD/PROBLEM/CALL_PATTERN/dod-DOD/`. Online budgets write `samples.csv` and `summary.json` under `solve-SECONDSs/`. The oracle writes the same two files directly in the cell directory. MSA writes `results.solve-SECONDSs.json` with per-instance scores. Pair with the policy results by problem, call pattern, DoD and zero-based sample ID. The online timer measures solver time, and the MSA and policy route timers include their execution loops.
+
+#### Rerun the distance-only oracle using online routes
+
+Rerun the PDTRP and PDCTRP oracle cells. Reuse the online OR-Tools, MSA and time-window oracle results. Each new solve starts from the better OR-Tools assignment among the shortest saved online route and the nearest-feasible route. The evaluator keeps the shortest route that passes simulator replay, including the saved online route if needed. Each solve uses 60 seconds of search without a strict improvement.
+
+After syncing the Python changes and launchers, run these commands from the HEC home directory. [HEC job array guide](https://lancaster-hec.readthedocs.io/en/latest/jobarrays.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/revealed-ppo-skew-oracle-online-seeded.sh" .
+sbatch revealed-ppo-skew-oracle-online-seeded.sh
+
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-seed20-oracle-online-seeded.sh" .
+sbatch hec-seed20-oracle-online-seeded.sh
+```
+
+The first array covers the 12 skewed and shuffled-call cells. Each task uses the newest completed online result for its cell with all four budgets present. If those results are still running, submit the rerun after they finish. The second array covers the original seed-20 uniform and ORTEC-location benchmarks at 50 and 100 customers. It uses the saved 1 s and 5 s online routes from PDTRP array `25958837` and PDCTRP array `25989872`. All three DoDs now need a solve because the dispatch rule depends on when requests arrive.
+
+The skewed results go under `artifacts/revealed-ppo/skew-baselines/ARRAY_ID/oracle-online-seeded/`. The seed-20 results go under `results/oracle-online-seeded/ARRAY_ID/`. The new columns in `samples.csv` give the online seed source, its distance, distance saved and the source of the final route. A zero saving means the oracle matched the best online result supplied for that instance.
 
 ## Fine-tune with more weight on lateness
 

@@ -297,6 +297,47 @@ def _demand_packing_route(customers, demands, capacity, reload_nodes, *, first=N
     return route
 
 
+def _add_forced_wait_constraints(routing, manager, transit_index, arrivals, travel, service, reload_nodes):
+    """Allow waiting only until the earliest release among unserved customers."""
+    solver = routing.solver()
+    latest_release = int(arrivals.max())
+    horizon = int(latest_release + (len(arrivals) + 1) * (travel.max() + service.max() + 1))
+    routing.AddDimension(transit_index, latest_release, horizon, True, "Time")
+    time_dimension = routing.GetDimensionOrDie("Time")
+    routing.AddConstantDimension(1, len(arrivals) + 1, True, "VisitOrder")
+    order = routing.GetDimensionOrDie("VisitOrder")
+    start, end = routing.Start(0), routing.End(0)
+    reloads = {manager.NodeToIndex(node) for node in reload_nodes}
+    customers = [index for index in range(routing.Size()) if index != start and index not in reloads]
+    releases = [
+        int(arrivals[manager.IndexToNode(index)])
+        for index in range(manager.GetNumberOfIndices())
+    ]
+    # A reload is a depot action between customers. On an empty vehicle at
+    # the depot the environment advances to the next call before dispatch.
+    routing.NextVar(start).RemoveValues(sorted(reloads))
+    for index in reloads:
+        routing.NextVar(index).RemoveValues(sorted(reloads - {index}) + [end])
+
+    for index in range(routing.Size()):
+        rank = order.CumulVar(index)
+        completion = time_dimension.CumulVar(index) + int(service[manager.IndexToNode(index)])
+        next_index = routing.NextVar(index)
+        # Replace the release of every visited customer with an upper bound.
+        # The earliest unserved release then determines the next dispatch time.
+        next_release = solver.Min([
+            releases[customer] + (latest_release - releases[customer])
+            * solver.IsLessOrEqualVar(order.CumulVar(customer), rank)
+            for customer in customers if customer != index
+        ] + [solver.IntConst(latest_release)])
+        wait = time_dimension.SlackVar(index)
+        has_next_stop = solver.IsDifferentCstVar(next_index, end)
+        solver.Add(wait == solver.ConditionalExpression(
+            has_next_stop, solver.Max(next_release - completion, 0), 0,
+        ))
+        solver.Add(solver.Element(releases, next_index) <= completion + wait)
+
+
 def solve_scenario(
     data,
     problem_name,
@@ -332,6 +373,8 @@ def solve_scenario(
     manager = pywrapcp.RoutingIndexManager(size, 1, 0)
     routing = pywrapcp.RoutingModel(manager)
 
+    dispatch_seeds = data.get("forced_wait_seeds")
+    forced_wait = dispatch_seeds is not None
     time_scale = 10000
     weight_scale = 1000000
     demand_scale = DEMAND_SCALE
@@ -366,7 +409,11 @@ def solve_scenario(
     objective_index = routing.RegisterTransitCallback(objective)
     routing.SetArcCostEvaluatorOfAllVehicles(objective_index)
 
-    if problem_name in TW_PROBLEMS:
+    if forced_wait:
+        _add_forced_wait_constraints(
+            routing, manager, transit_index, arrivals, travel, service, data["reload_nodes"],
+        )
+    elif problem_name in TW_PROBLEMS:
         # Include enough room to visit every customer after the latest release
         # or opening time, even for scenarios using large absolute time units.
         windows = np.rint(np.asarray(data["windows"]) * time_scale).astype(np.int64)
@@ -473,18 +520,15 @@ def solve_scenario(
                 f"first_demands={[round(float(data['demand'][node]), 6) for node in first_customers]}"
             )
         customers = [first, *[node for node in customers if node != first]]
-    initial_route = []
-    if problem_name in CAPACITY_PROBLEMS:
+    if problem_name in CAPACITY_PROBLEMS and not forced_wait:
         initial_route = _demand_packing_route(
             customers, scaled_demands, capacity, data["reload_nodes"], first=first,
         )
     else:
         initial_route = customers
 
-    initial_routes = [
-        ("demand_packing" if problem_name in CAPACITY_PROBLEMS else "customer_order",
-         initial_route)
-    ] if not first_nodes or first is not None else []
+    seed_method = "demand_packing" if problem_name in CAPACITY_PROBLEMS else "customer_order"
+    initial_routes = [(seed_method, initial_route)] if not first_nodes or first is not None else []
     if problem_name in TW_PROBLEMS and initial_routes:
         deadline_route = _deadline_ordered_route(
             customers, first_customers, windows,
@@ -509,6 +553,14 @@ def solve_scenario(
             )
             if deadline is not None and deadline != packed:
                 initial_routes.append(("earliest_deadline_after_reload", [first_reload, *deadline]))
+
+    seed_policy = initial_route_policy(problem_name)
+    if forced_wait:
+        initial_routes = list(dispatch_seeds.items())
+        seed_policy = (
+            "best_of_online_ortools_and_nearest_feasible_dispatch"
+            if "online_ortools" in dispatch_seeds else "nearest_feasible_dispatch"
+        )
 
     # Reading a seed implicitly closes the model. Preserve guided local search
     # when closing it, but do not apply the improvement-search deadline to seed
@@ -565,7 +617,7 @@ def solve_scenario(
             "weight_scale": weight_scale,
             "objective_scale": objective_scale,
             "demand_scale": demand_scale,
-            "initial_route_policy": initial_route_policy(problem_name),
+            "initial_route_policy": seed_policy,
             "initial_route_method": initial_method,
             "initial_solver_objective": (
                 (initial_objective + lateness_constant) / objective_scale

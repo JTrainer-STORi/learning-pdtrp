@@ -14,6 +14,34 @@ import evaluate_clairvoyant_ortools
 from utils.ortools_reloads import DEPOT_RETURN_POLICY
 
 
+def test_oracle_seeds_matching_online_sample_from_saved_results(tmp_path):
+    dataset = tmp_path / "tiny.txt"
+    dataset.write_text(
+        "0 0 1 0 0 1 arrival_times 0 0 0 service_times 0 0 0 "
+        "demands 0 0.6 0.6 tour 1 2 1 3 1 visit_times 0 15 30 45 60\n" * 2
+    )
+    online = tmp_path / "online"
+    oracle = tmp_path / "oracle"
+    common = ["--problem", "pdctrp", "--dataset", str(dataset), "--offset", "1", "--num-samples", "1"]
+    evaluate_online_ortools.main([*common, "--output", str(online), "--online-time-ms", "10"])
+    summary = evaluate_clairvoyant_ortools.main([
+        *common, "--output", str(oracle), "--static-time-ms", "10", "--online-seed-results", str(online),
+    ])
+    with (oracle / "samples.csv").open(newline="") as stream:
+        row = next(csv.DictReader(stream))
+    assert row["sample"] == "1"
+    assert row["online_seed_source"] == str(online)
+    assert float(row["static_objective"]) <= float(row["online_seed_objective"])
+    assert float(row["online_seed_distance_saved"]) >= 0
+    assert summary["static_initial_route_policy"] == "best_of_online_ortools_and_nearest_feasible_dispatch"
+
+    with pytest.raises(ValueError, match="missing selected sample IDs"):
+        evaluate_clairvoyant_ortools.main([
+            *common, "--offset", "0", "--output", str(oracle), "--static-time-ms", "10",
+            "--online-seed-results", str(online),
+        ])
+
+
 def test_evaluation_writes_oracle_stopping_configuration_and_results(tmp_path, monkeypatch):
     dataset = tmp_path / "tiny.txt"
     dataset.write_text(
@@ -179,11 +207,19 @@ def test_results_record_depot_return_and_initial_route_policies(tmp_path, module
     assert result["depot_return_policy"] == (
         "not_applicable" if problem == "pdtrptw" else DEPOT_RETURN_POLICY
     )
-    assert result["initial_route_policy"] == {
+    expected_seed = {
         "pdctrp": "demand_packing",
         "pdctrptw": "best_of_demand_packing_and_earliest_deadline",
         "pdtrptw": "best_of_customer_order_and_earliest_deadline",
     }[problem]
+    if prefix == "static":
+        if problem == "pdctrp":
+            expected_seed = "nearest_feasible_dispatch"
+        assert result["static_wait_policy"] == (
+            "forced_wait_only" if problem == "pdctrp" else "release_and_window_waiting"
+        )
+        assert result["static_initial_route_policy"] == expected_seed
+    assert result["initial_route_policy"] == expected_seed
 
 
 @pytest.mark.parametrize("total_limit", [None, "1000"])

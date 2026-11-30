@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import csv
+import hashlib
 import json
 from pathlib import Path
 
@@ -164,6 +165,11 @@ def parse_args(argv=None, *, method=None):
         )
     else:
         parser.set_defaults(method=method)
+    if method != "online":
+        parser.add_argument(
+            "--online-seed-results", action="append", default=[], metavar="DIR",
+            help="Online OR-Tools result directory used to seed PDTRP or PDCTRP oracle routes. Repeat for multiple budgets.",
+        )
     prefixes = ("online", "static") if method is None else (("online",) if method == "online" else ("static",))
     for prefix in prefixes:
         label = "online reoptimization" if prefix == "online" else "clairvoyant oracle"
@@ -182,9 +188,46 @@ def parse_args(argv=None, *, method=None):
         parser.error("sample count and max-trips must be positive")
     if args.offset < 0:
         parser.error("offset must be nonnegative")
+    if getattr(args, "online_seed_results", []) and (
+        args.method == "online" or args.problem not in ("pdtrp", "pdctrp")
+    ):
+        parser.error("--online-seed-results requires a PDTRP or PDCTRP oracle evaluation")
     if method != "oracle":
         validate_service_time_arguments(parser, args)
     return args
+
+
+def _load_online_seeds(args, sample_count):
+    """Read completed online results indexed by the dataset's global sample ID."""
+    sample_ids = range(args.offset, args.offset + sample_count)
+    seeds = {sample: [] for sample in sample_ids}
+    dataset = Path(args.dataset).resolve()
+    dataset_hash = None
+    for directory in getattr(args, "online_seed_results", []):
+        source = Path(directory).resolve()
+        summary = json.loads((source / "summary.json").read_text())
+        if (summary["method"] != "online" or summary["problem"] != args.problem
+                or summary["dataset_parameters"] != dataset_time_options(args)):
+            raise ValueError(f"Online seed settings do not match the oracle dataset: {source}")
+        checksum = source.parent / "input.sha256"
+        if checksum.is_file():
+            if dataset_hash is None:
+                with dataset.open("rb") as stream:
+                    dataset_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+            matches_dataset = checksum.read_text().split()[0] == dataset_hash
+        else:
+            matches_dataset = Path(summary["dataset"]).resolve() == dataset
+        if not matches_dataset:
+            raise ValueError(f"Online seed dataset does not match {dataset}: {source}")
+        with (source / "samples.csv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        by_sample = {int(row["sample"]): row for row in rows}
+        if len(rows) != len(by_sample) or any(sample not in by_sample for sample in sample_ids):
+            raise ValueError(f"Online seed rows are duplicate or missing selected sample IDs: {source}")
+        for sample in sample_ids:
+            row = by_sample[sample]
+            seeds[sample].append((str(source), float(row["online_objective"]), json.loads(row["online_tour"])))
+    return seeds
 
 
 def run_evaluation(args, *, online_evaluator=None, static_evaluator=None):
@@ -223,6 +266,8 @@ def run_evaluation(args, *, online_evaluator=None, static_evaluator=None):
     online_termination_reasons = Counter()
     run_online = args.method in ("both", "online")
     run_static = args.method in ("both", "oracle")
+    seed_sources = getattr(args, "online_seed_results", [])
+    online_seeds = _load_online_seeds(args, len(dataset)) if seed_sources else {}
     if (run_online and online_evaluator is None) or (run_static and static_evaluator is None):
         raise ValueError("An evaluator is required for each selected method")
     for index, item in enumerate(dataset):
@@ -244,8 +289,14 @@ def run_evaluation(args, *, online_evaluator=None, static_evaluator=None):
                 "online_tour": json.dumps(online_tour),
             })
         if run_static:
+            seed_options = {}
+            if seed_sources:
+                seeds = online_seeds[row["sample"]]
+                if run_online:
+                    seeds = [*seeds, ("paired_online", online, online_tour)]
+                seed_options["online_seeds"] = seeds
             static, static_runtime, static_tour, static_details = static_evaluator(
-                args, problem, actual, return_details=True
+                args, problem, actual, return_details=True, **seed_options,
             )
             row.update({
                 "static_objective": static,
@@ -266,6 +317,14 @@ def run_evaluation(args, *, online_evaluator=None, static_evaluator=None):
                 "static_solver_status", "static_termination_reason", "static_improvement_count",
                 "online_tour", "static_tour",
             )}
+        if seed_sources:
+            seed_objective = static_details["online_seed_objective"]
+            row.update({
+                "online_seed_source": static_details["online_seed_source"],
+                "online_seed_objective": seed_objective,
+                "online_seed_distance_saved": seed_objective - static,
+                "static_route_source": static_details["route_source"],
+            })
         rows.append(row)
 
     summary = {
@@ -301,7 +360,12 @@ def run_evaluation(args, *, online_evaluator=None, static_evaluator=None):
             ),
         })
     if run_static:
+        static_seed_policy = static_details.get("initial_route_policy", summary["initial_route_policy"])
+        if not run_online:
+            summary["initial_route_policy"] = static_seed_policy
         summary.update({
+            "static_wait_policy": static_details.get("wait_policy", "not_recorded"),
+            "static_initial_route_policy": static_seed_policy,
             "static_time_ms": args.static_time_ms,
             "static_no_improvement_ms": args.static_no_improvement_ms,
             "static_stopping_rule": (
@@ -322,6 +386,14 @@ def run_evaluation(args, *, online_evaluator=None, static_evaluator=None):
             summary["online_objective_mean"] / summary["static_objective_mean"]
             - 1.0
         ) * 100.0
+    if seed_sources:
+        summary.update({
+            "static_online_seed_results": [str(Path(source).resolve()) for source in seed_sources],
+            "static_online_seed_distance_saved_mean": float(
+                np.mean([row["online_seed_distance_saved"] for row in rows])
+            ),
+            "static_online_seed_improved_samples": sum(row["online_seed_distance_saved"] > 0 for row in rows),
+        })
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     with (output / "samples.csv").open("w", newline="") as file:
