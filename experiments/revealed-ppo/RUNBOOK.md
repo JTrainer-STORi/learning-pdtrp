@@ -235,6 +235,40 @@ in the routes actually taken.
     artifacts/revealed-ppo/ppo-msa/GPU_ARRAY_ID/cuda
 ```
 
+## PPO-MSA with 20 scenarios
+
+The GPU array pairs 10 and 20 scenarios on the same allocation for each
+checkpoint, test file and scenario seed. It reuses all 24 200-epoch-budget
+checkpoints and all 48 seed-26414 test files from the 50-customer benchmark.
+The first 288 tasks use scenario seed 0. The remaining 144 tasks repeat
+all PDCTRPTW cells with scenario seeds 1 and 2. Each task runs both counts
+on all 100 instances in its file, for 43,200 paired route evaluations.
+Both counts use the original candidate rule and one greedy PPO completion
+per candidate and sampled future.
+
+After syncing the checkout, submit from your HEC home directory.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-ppo-msa-k20.sh" .
+sbatch hec-ppo-msa-k20.sh
+```
+
+Results are under `artifacts/revealed-ppo/ppo-msa-k20/ARRAY_ID/cuda/`.
+After the array completes, run the comparison from the HEC checkout.
+
+```bash
+.venv/bin/python experiments/revealed-ppo/summarize_ppo_msa_scenarios.py \
+    artifacts/revealed-ppo/ppo-msa-k20/ARRAY_ID/cuda
+```
+
+The report checks all 432 pairs and writes `k10-vs-k20.csv` beside the
+`cuda` directory. It reports means, P95 and P99 objectives, the mean of the
+worst 5% of objectives, mean lateness and late-route rate, paired wins and
+losses, and route time. Use the seed-0 rows for coverage across all four
+problems. PDCTRPTW also has separate rows for each scenario seed and rows
+pooled across all three. The number of distinct test instances is recorded
+alongside the number of paired route evaluations.
+
 ## Transfer to 100 customers
 
 These jobs run the same 24 validation-selected, 50-customer checkpoints from

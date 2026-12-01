@@ -4,17 +4,19 @@ TRAINING_FAMILIES=(uniform-uniform skew-spatio-temporal-v2)
 SEEDS=(0 1 2)
 TEST_FAMILIES=(uniform-uniform skew-spatio-temporal-v2 skew-spatio-temporal-v2-shuffled-calls ortec-locations)
 DODS=(0.2 0.5 0.8)
-SCENARIO_COUNTS=(5 10)
+if ! declare -p SCENARIO_COUNTS >/dev/null 2>&1; then
+    SCENARIO_COUNTS=(5 10)
+fi
 
 ROOT="$PWD/artifacts/revealed-ppo"
 TRAINING_ROOT="$ROOT/main-table/26538350"
 TEST_ROOT="$ROOT/data/main-table-26414/test"
-RESULT_ROOT="$ROOT/ppo-msa/$SLURM_ARRAY_JOB_ID/$DEVICE"
+RESULT_ROOT=${PPO_MSA_RESULT_ROOT:-"$ROOT/ppo-msa/$SLURM_ARRAY_JOB_ID/$DEVICE"}
 ORTEC_SOURCE="$PWD/datasets/sources/ORTEC-VRPTW-ASYM-00c5356f-d1-n258-k12.txt"
 ORTEC_SHA256=ee5b9c738890919a23751a20903e0209cbe6e165385af0e856246a540728398d
 
 # DoD varies fastest, then test family, checkpoint seed, training family and problem.
-TASK=$((SLURM_ARRAY_TASK_ID - 1))
+TASK=${PPO_MSA_CASE_INDEX:-$((SLURM_ARRAY_TASK_ID - 1))}
 DOD=${DODS[$((TASK % 3))]}
 TEST_FAMILY=${TEST_FAMILIES[$((TASK / 3 % 4))]}
 SEED=${SEEDS[$((TASK / 12 % 3))]}
@@ -43,6 +45,9 @@ INPUT="$DIRECTORY/${PROBLEM}50-dod${DOD}-th10-seed26414${SUFFIX}.txt"
 DATASET="$TEST_ROOT/$PROBLEM/$INPUT"
 TRAINING_CASE="$TRAINING_ROOT/$PROBLEM/$TRAINING_FAMILY/seed-$SEED"
 OUT="$RESULT_ROOT/$PROBLEM/$TRAINING_FAMILY/seed-$SEED/$TEST_FAMILY/dod-$DOD"
+if [[ -n ${PPO_MSA_SCENARIO_SEED:-} ]]; then
+    OUT="$OUT/scenario-seed-$PPO_MSA_SCENARIO_SEED"
+fi
 
 shopt -s nullglob
 CHECKPOINTS=("$TRAINING_CASE"/models/*/*/best-validation-through-200.pth)
@@ -68,6 +73,6 @@ for SCENARIOS in "${SCENARIO_COUNTS[@]}"; do
         --problem "$PROBLEM" --checkpoint "${CHECKPOINTS[0]}" --dataset "$DATASET" \
         --num-samples 100 --offset 0 --speed 4 --time-horizon 10 --latest-end 2 \
         --time-window-scenario wide --service-times-mean 3 --service-times-var 5 \
-        --device "$DEVICE" --seed 0 --dod "$DOD" --scenarios "$SCENARIOS" --candidates 2 \
+        --device "$DEVICE" --seed "${PPO_MSA_SCENARIO_SEED:-0}" --dod "$DOD" --scenarios "$SCENARIOS" --candidates 2 \
         "${PRIOR[@]}" --output-dir "$OUT/scenarios-$SCENARIOS"
 done
