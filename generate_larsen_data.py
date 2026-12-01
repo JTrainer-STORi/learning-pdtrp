@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Generate Larsen's chapter 5 PDTRP scenarios with variable customer counts."""
+"""Generate variable-count Larsen benchmarks for Chapters 5 and 7."""
 
 import argparse
 from collections import Counter
@@ -15,20 +15,40 @@ import numpy as np
 import torch
 
 from evaluate_model_free import nearest_neighbour
-from problems import PDTRP
-from problems.larsen_generation import DYNAMISM_LEVELS, SCENARIOS, generate_balanced_instances
+from problems import PDCTRPTW, PDTRP, PDTRPTW
+from problems.larsen_generation import (
+    CHAPTER7_SCENARIOS, DEFAULT_CANDIDATE_LIMIT, DYNAMISM_LEVELS, SCENARIOS,
+    generate_balanced_instances, scenario_parameters,
+)
 from problems.size_conventions import CUSTOMER_SIZE_CONVENTION
+from problems.time_windows import TIME_WINDOW_SCENARIOS
+from problems.utils import generate_scaled_demands
 from utils.data_utils import dataset_to_input, format_dataset_row
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", choices=tuple(SCENARIOS), default="A")
-    parser.add_argument("--instances-per-dod", type=int, default=50)
+    parser.add_argument("--chapter", choices=(5, 7), type=int, default=5)
+    parser.add_argument("--scenario", help="Chapter 5: A, B, C. Chapter 7: A-narrow, A-wide, B-narrow, B-wide")
+    parser.add_argument("--problem", choices=("pdtrp", "pdtrptw", "pdctrptw"),
+                        help="Chapter 7 also supports the repository's capacitated extension")
+    parser.add_argument("--instances-per-dod", type=int, help="Defaults to 50 for Chapter 5 and 100 for Chapter 7")
     parser.add_argument("--seed", type=int, default=20)
-    parser.add_argument("--max-candidates", type=int, default=1_000_000)
+    parser.add_argument("--max-candidates", type=int, default=DEFAULT_CANDIDATE_LIMIT)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.scenario is None:
+        args.scenario = "A" if args.chapter == 5 else "A-narrow"
+    scenarios = SCENARIOS if args.chapter == 5 else CHAPTER7_SCENARIOS
+    if args.scenario not in scenarios:
+        parser.error(f"Chapter {args.chapter} scenarios are {', '.join(scenarios)}")
+    problems = ("pdtrp",) if args.chapter == 5 else ("pdtrptw", "pdctrptw")
+    if args.problem is None:
+        args.problem = problems[0]
+    if args.problem not in problems:
+        parser.error(f"Chapter {args.chapter} supports {', '.join(problems)}")
+    if args.instances_per_dod is None:
+        args.instances_per_dod = 50 if args.chapter == 5 else 100
     if args.instances_per_dod < 1 or args.max_candidates < 1:
         parser.error("instances-per-dod and max-candidates must be positive")
     if not 0 <= args.seed < 2**32:
@@ -43,7 +63,7 @@ def describe(values):
             "p95": float(np.quantile(values, 0.95)), "max": float(values.max())}
 
 
-def plot_overview(groups, rows, output, scenario):
+def plot_overview(groups, rows, output, scenario, expected):
     import matplotlib
     matplotlib.use("Agg")
     from matplotlib import pyplot as plt
@@ -55,7 +75,7 @@ def plot_overview(groups, rows, output, scenario):
                     bins=np.arange(min(row["customers"] for row in rows) - 0.5,
                                    max(row["customers"] for row in rows) + 1.5),
                     color="#27849b", edgecolor="white")
-    axes[0, 0].axvline(SCENARIOS[scenario], color="#c05a32", linestyle="--", label="Nominal expected count")
+    axes[0, 0].axvline(expected, color="#c05a32", linestyle="--", label="Nominal expected count")
     axes[0, 0].set(xlabel="Realized customers (depot excluded)", ylabel="Instances")
     axes[0, 0].legend()
     axes[0, 1].errorbar(levels, [np.mean(x) for x in sizes],
@@ -79,7 +99,7 @@ def plot_overview(groups, rows, output, scenario):
     axes[1, 1].set_aspect("equal")
     axes[1, 1].legend(loc="upper left", fontsize="small")
     fig.colorbar(scatter, ax=axes[1, 1], label="Dynamic call time (minutes)")
-    fig.suptitle(f"Larsen Scenario {scenario}: μ={SCENARIOS[scenario]}, T=8 h, "
+    fig.suptitle(f"Larsen Scenario {scenario}: μ={expected}, T=8 h, "
                  f"{len(rows)} instances; exact dynamism quotas")
     fig.savefig(output / "overview.png", dpi=180)
     fig.savefig(output / "overview.pdf")
@@ -90,20 +110,28 @@ def generate(args):
     output = args.output_dir
     if output.exists():
         raise FileExistsError(f"Output directory already exists: {output}")
-    expected = SCENARIOS[args.scenario]
+    scenario = f"{args.chapter}-{args.scenario}"
+    expected, weights, width = scenario_parameters(scenario)
+    problem = {"pdtrp": PDTRP, "pdtrptw": PDTRPTW, "pdctrptw": PDCTRPTW}[args.problem]
     groups, selection = generate_balanced_instances(
-        expected, args.instances_per_dod, args.seed, args.max_candidates
+        expected, args.instances_per_dod, args.seed, args.max_candidates, scenario,
     )
     rows, datasets, group_metadata = [], {}, {}
     for level, group in groups.items():
         lines = []
         for group_index, instance in enumerate(group):
             sample = instance["sample"]
+            if args.problem == "pdctrptw":
+                rng = np.random.default_rng(np.random.SeedSequence([args.seed, instance["candidate_index"], 2]))
+                demand = generate_scaled_demands(1, instance["customers"], 1.0, 3, 9, rng=rng)[0]
+                sample = dict(sample, demand=np.r_[0.0, demand], vehicle_capacity=np.array([1.0]))
             tensor_sample = {key: torch.as_tensor(value, dtype=torch.bool if key == "graph" else torch.float32)
                              for key, value in sample.items()}
-            actual = dataset_to_input(tensor_sample, "pdtrp", "cpu")
-            tour, times = nearest_neighbour(PDTRP, actual)
-            distance = float(PDTRP.get_costs(actual, tour)[0].item())
+            actual = dataset_to_input(tensor_sample, args.problem, "cpu")
+            tour, times = nearest_neighbour(problem, actual)
+            route = tour[0]
+            distances = actual["distance_matrix"][0]
+            distance = (distances[route[:-1], route[1:]].sum() + distances[route[-1], 0]).item()
             service = float(sample["service_times"].sum())
             finish = float(times[0, -1].item())
             travel = distance / (4.0 / 60.0)
@@ -125,23 +153,27 @@ def generate(args):
     source_root = Path(__file__).resolve().parent
     source_files = ["generate_larsen_data.py", "problems/larsen_generation.py", "problems/utils.py",
                     "problems/size_conventions.py",
-                    "utils/data_utils.py", "problems/pdtrp/problem_pdtrp.py",
-                    "problems/pdtrp/state_pdtrp.py", "problems/request_events.py", "evaluate_model_free.py"]
+                    "utils/data_utils.py", "problems/time_windows.py", "problems/request_events.py",
+                    "problems/time_window_events.py", "evaluate_model_free.py"]
+    module = {"pdtrp": "pdtrp", "pdtrptw": "pdtrp_tw", "pdctrptw": "pdctrp_tw"}[args.problem]
+    source_files += [f"problems/{module}/{kind}_{args.problem}.py" for kind in ("problem", "state")]
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source_root,
                               capture_output=True, text=True).stdout.strip() or None
     metadata = {
         "schema_version": 1, "size_convention": CUSTOMER_SIZE_CONVENTION,
-        "problem": "pdtrp", "scenario": args.scenario,
+        "problem": args.problem, "chapter": args.chapter, "scenario": args.scenario,
         "nominal_expected_customers": expected, "counts_exclude_depot": True,
         "instances_per_dod": args.instances_per_dod, "num_samples": len(rows), "seed": args.seed,
-        "source": "imm143.pdf, chapter 5, section 5.2.1, printed pp. 69–70",
+        "source": ("imm143.pdf, §5.2.1, printed pp. 69–70" if width is None
+                   else "imm143.pdf, §7.4, Fig. 7.2 and Table 7.1, printed pp. 116–119"),
         "advance_count_convention": "Discrete uniform on integers 0 through mu inclusive",
         "dynamic_count_distribution": "Poisson(mu - advance_customers)",
         "call_time_distribution": "Uniform on (0, 480] minutes conditional on dynamic count",
         "selection": "Exact rational dynamism on 0,5,...,100 percent; balanced quotas; empty instances excluded",
         "selection_statistics": selection,
         "rounding_note": "Integer advance-count endpoints and exact percentage selection are explicit interpretations; original code rounding is not specified in the thesis.",
-        "coordinates": "Continuous uniform unit square; depot (0.5,0.5); intended square width 10 km",
+        "coordinates": ("Continuous uniform unit square; depot (0.5,0.5); intended square width 10 km"
+                        if width is None else "Unit square split into nine equal cells; central depot; intended square width 10 km"),
         "speed_units_per_hour": 4, "time_horizon_hours": 8,
         "service_time_mean_minutes": 3, "service_time_variance_minutes_squared": 5,
         "reference_method": "nearest_neighbour", "reference_is_optimal": False,
@@ -156,6 +188,16 @@ def generate(args):
                           for name in source_files},
         "dataset_sha256": {name: hashlib.sha256(payload.encode()).hexdigest() for name, payload in datasets.items()},
     }
+    if width is not None:
+        metadata.update(
+            dynamic_region_weights_south_to_north=np.asarray(weights).reshape(3, 3).tolist(),
+            advance_locations="Uniform unit square",
+            window_width_bounds_minutes=TIME_WINDOW_SCENARIOS[width],
+            window_generation="Repository bounded closing-time sampler; dynamic openings are call plus depot travel",
+            chapter7_count_convention="Nominal mean 40 and Chapter 5 advance-count and quota conventions",
+        )
+    if args.problem == "pdctrptw":
+        metadata["capacity_extension"] = {"vehicle_capacity": 1.0, "target_min_trips": [3, 9]}
     output.mkdir(parents=True)
     for name, payload in datasets.items():
         (output / name).write_text(payload)
@@ -164,7 +206,7 @@ def generate(args):
         writer.writeheader()
         writer.writerows(rows)
     (output / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    plot_overview(groups, rows, output, args.scenario)
+    plot_overview(groups, rows, output, args.scenario, expected)
     return {"output_dir": str(output), "samples": len(rows), "candidates": selection["candidates"],
             "customers": metadata["realized_customers"], "preview": str(output / "overview.png")}
 

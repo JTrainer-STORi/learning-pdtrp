@@ -10,6 +10,7 @@ import numpy as np
 from problems.pdtrp.state_pdtrp import StatePDTRP
 
 from problems.utils import nearest_neighbor_graph, sample_lognorm, subsample_ortec 
+from problems.larsen_generation import populate_training_dataset
 from problems.location_generation import assign_request_times, time_and_subregion_generation
 
 class PDTRP(object):
@@ -135,7 +136,7 @@ class PDTRP(object):
     #def generate_scenarios(existing_input, num_scenarios):
     
 class PDTRPDataset(Dataset):
-    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=None, theta=None, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, min_customers=None, max_customers=None, time_horizon_per_customer=None, randomize_customer_ids=False, shuffled_call_seed=None):
+    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=None, theta=None, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, min_customers=None, max_customers=None, time_horizon_per_customer=None, randomize_customer_ids=False, shuffled_call_seed=None, larsen_scenario=None):
         """
         Use this function for either loading a dataset from a file or generating a new dataset.
 
@@ -159,6 +160,11 @@ class PDTRPDataset(Dataset):
 
         """
 
+        if larsen_scenario is not None:
+            if not larsen_scenario.startswith("5-"):
+                raise ValueError("This problem requires a Chapter 5 Larsen scenario")
+            if use_ortec is not None or time_horizon_per_customer is not None:
+                raise ValueError("Larsen generation requires synthetic geography and a fixed horizon")
         min_total, max_total = resolve_node_bounds(
             min_total, max_total, min_customers, max_customers
         )
@@ -260,6 +266,9 @@ class PDTRPDataset(Dataset):
                 self.arrival_times += arrival_times
                 self.service_times += service_times
                 self.distance_matrix += distance_matrix
+
+        elif larsen_scenario is not None:
+            populate_training_dataset(self, larsen_scenario, batch_size, num_samples)
 
         else:
             if arrival_weights is not None and arrival_skews is not None:

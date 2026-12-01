@@ -7,11 +7,14 @@ import pytest
 import torch
 
 import generate_larsen_data
-from problems import PDTRP
+from options import get_options
+from problems import PDCTRPTW, PDTRP, PDTRPTW
 from problems.larsen_generation import (
-    DYNAMISM_LEVELS, dynamism_level, generate_balanced_instances, sample_instance,
+    CHAPTER7_WEIGHTS, DYNAMISM_LEVELS, draw_batch_counts, dynamism_level,
+    generate_balanced_instances, request_features, sample_instance,
 )
 from utils.data_utils import dataset_to_input
+from utils.training_data import make_training_dataset, make_validation_datasets
 
 
 @pytest.mark.parametrize(
@@ -105,3 +108,91 @@ def test_candidate_budget_does_not_silently_return_incomplete_groups(tmp_path):
     with pytest.raises(RuntimeError, match="Candidate limit"):
         generate_larsen_data.generate(args)
     assert not args.output_dir.exists()
+
+
+def test_batch_counts_have_poisson_marginal_and_vary_between_batches():
+    rng = np.random.default_rng(901)
+    batches = [draw_batch_counts(20, (0, 5, 10, 15, 20), 8, rng) for _ in range(3000)]
+    advances = np.concatenate([advance for advance, _ in batches])
+    totals = np.repeat([total for _, total in batches], 8)
+    for advance in (0, 5, 10, 15, 20):
+        mask = advances == advance
+        dynamic = totals[mask] - advance
+        assert mask.mean() == pytest.approx(0.2, abs=0.02)
+        assert dynamic.mean() == pytest.approx(20 - advance, abs=0.4)
+        assert dynamic.var() == pytest.approx(20 - advance, abs=1.7)
+    assert totals.min() > 0
+    assert totals.max() > 20
+
+
+def test_chapter7_cells_and_widths_use_matched_calls():
+    seed = 712
+    scenarios = ("7-A-narrow", "7-A-wide", "7-B-narrow", "7-B-wide")
+    # Request features can be measured without creating a large distance matrix.
+    for weights in CHAPTER7_WEIGHTS.values():
+        coords, _, _ = request_features(4000, 8000, np.random.default_rng(seed), weights=weights)
+        xy = (coords[4000:] * 3).astype(int)
+        regions = xy[:, 0] + 3 * xy[:, 1]
+        shares = np.bincount(regions, minlength=9) / len(regions)
+        np.testing.assert_allclose(shares, np.array(weights) / sum(weights), atol=0.015)
+        np.testing.assert_allclose(coords[:4000].mean(axis=0), [0.5, 0.5], atol=0.02)
+    a_narrow, a_wide, b_narrow, b_wide = [
+        sample_instance(10, 30, np.random.default_rng(seed), scenario) for scenario in scenarios
+    ]
+    for sample in (a_wide, b_narrow, b_wide):
+        np.testing.assert_array_equal(a_narrow["arrival_times"], sample["arrival_times"])
+        np.testing.assert_array_equal(a_narrow["service_times"], sample["service_times"])
+    for narrow, wide in ((a_narrow, a_wide), (b_narrow, b_wide)):
+        np.testing.assert_array_equal(narrow["all_nodes"], wide["all_nodes"])
+        for sample, minimum, maximum in ((narrow, 30, 90), (wide, 60, 180)):
+            calls = sample["arrival_times"]
+            dynamic = calls > 0
+            opening = calls + sample["distance_matrix"][0] / sample["speed"][0]
+            np.testing.assert_allclose(sample["window_starts"][dynamic], opening[dynamic], atol=0.0005)
+            widths = (sample["window_ends"] - sample["window_starts"])[1:]
+            assert (widths >= minimum - 0.001).all() and (widths <= maximum + 0.001).all()
+            assert sample["window_ends"].max() <= 600
+
+
+@pytest.mark.parametrize("problem_class, scenario", [
+    (PDTRP, "5-A"), (PDTRPTW, "7-B-narrow"), (PDCTRPTW, "7-A-wide"),
+])
+def test_training_and_validation_use_poisson_dataset(problem_class, scenario):
+    opts = get_options([
+        "--problem", problem_class.NAME, "--larsen-scenario", scenario, "--encoder", "transformer",
+        "--training-data-seed", "10", "--epoch_size", "96", "--batch_size", "4",
+        "--rollout_batch_size", "4", "--val_size", "8",
+    ])
+    assert (opts.min_dod, opts.max_dod) == (0, 1)
+    dataset = make_training_dataset(problem_class, opts, 0)
+    matched = make_training_dataset(problem_class, opts, 0)
+    shapes = [len(nodes) for nodes in dataset.all_nodes]
+    assert len(set(shapes)) > 1
+    assert all(len(set(shapes[i:i + 4])) == 1 for i in range(0, len(shapes), 4))
+    for first, second in zip(dataset.arrival_times, matched.arrival_times):
+        np.testing.assert_array_equal(first, second)
+    validation, = make_validation_datasets(problem_class, opts)
+    assert len({len(nodes) for nodes in validation.all_nodes}) > 1
+    if scenario.startswith("7-"):
+        assert dataset.min_time_window == (30 if scenario.endswith("narrow") else 60)
+    if problem_class is PDCTRPTW:
+        assert (dataset[0]["demand"][1:] > 0).all()
+
+
+def test_chapter7_benchmark_exports_native_capacitated_dataset(tmp_path):
+    args = generate_larsen_data.parse_args([
+        "--chapter", "7", "--scenario", "B-narrow", "--problem", "pdctrptw",
+        "--instances-per-dod", "1", "--output-dir", str(tmp_path / "chapter7"),
+    ])
+    result = generate_larsen_data.generate(args)
+    assert result["samples"] == len(DYNAMISM_LEVELS)
+    manifest = json.loads((args.output_dir / "manifest.json").read_text())
+    assert manifest["dynamic_region_weights_south_to_north"] == [[5, 1, 1], [3, 6, 10], [1, 15, 12]]
+    dataset = PDCTRPTW.make_dataset(
+        filename=str(args.output_dir / "instances.txt"), num_samples=result["samples"], batch_size=1,
+    )
+    for level, sample in zip(DYNAMISM_LEVELS, dataset):
+        calls = sample["arrival_times"][1:]
+        assert 100 * calls.gt(0).sum() == level * len(calls)
+        assert len(sample["tour_nodes"]) + 1 == len(sample["visit_times"])
+        assert set(sample["tour_nodes"].tolist()) == set(range(len(calls) + 1))

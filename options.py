@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import torch
+from problems.larsen_generation import TRAINING_SCENARIOS, scenario_parameters
 from problems.location_generation import add_skew_presets, skew_spatio_temporal_options
 from problems.size_conventions import CUSTOMER_SIZE_CONVENTION, resolve_node_bounds
 from problems.time_windows import add_time_window_arguments, validate_time_window_arguments
@@ -28,12 +29,14 @@ def get_options(args=None):
                         help="Legacy minimum total-node count INCLUDING the depot; use --min-customers for N")
     parser.add_argument('--max_total', type=int,
                         help="Legacy maximum total-node count INCLUDING the depot; use --max-customers for N")
-    parser.add_argument('--min_dod', type=float, default=0.2,
+    parser.add_argument('--min_dod', type=float,
                         help='The minimum ratio of dynamic nodes')
-    parser.add_argument('--max_dod', type=float, default=0.8,
+    parser.add_argument('--max_dod', type=float,
                         help='The maximum ratio of dynamic nodes')
     geography = parser.add_mutually_exclusive_group()
     add_skew_presets(geography)
+    geography.add_argument('--larsen-scenario', choices=TRAINING_SCENARIOS,
+                           help='Use the Larsen Poisson candidate process; DoD bounds apply to the nominal rate')
     geography.add_argument('--ortec-training-locations', nargs='+',
                            help='Sample training coordinates from these ORTEC source files with synthetic dynamics')
     parser.add_argument('--n_subregions', type=int,
@@ -246,7 +249,6 @@ def get_options(args=None):
     parser.add_argument('--print_query_times', action='store_true',
                         help='Print query times for the model to stdout')
     opts = parser.parse_args(args)
-    validate_time_window_arguments(parser, opts)
     if opts.best_validation_milestones and (
         not opts.save_best_validation or min(opts.best_validation_milestones) < 1
     ):
@@ -261,11 +263,12 @@ def get_options(args=None):
     custom_locations = any(value is not None for value in (
         opts.n_subregions, opts.arrival_weights, opts.arrival_skews, opts.use_ortec,
     ))
-    if (opts.skew_version is not None or opts.ortec_training_locations) and custom_locations:
+    if (opts.skew_version is not None or opts.ortec_training_locations or opts.larsen_scenario) and custom_locations:
         parser.error('A geography preset cannot be combined with --n_subregions, '
                      '--arrival_weights, --arrival_skews or --use_ortec')
-    if opts.skew_version is None and not opts.ortec_training_locations and not custom_locations:
+    if opts.skew_version is None and not opts.ortec_training_locations and not opts.larsen_scenario and not custom_locations:
         opts.ortec_training_locations = saved.get('ortec_training_locations')
+        opts.larsen_scenario = saved.get('larsen_scenario')
         opts.skew_version = saved.get('skew_version')
         if opts.skew_version is None and saved.get('skew_spatio_temporal'):
             opts.skew_version = 1
@@ -275,6 +278,31 @@ def get_options(args=None):
             setattr(opts, key, value)
     elif opts.n_subregions is None:
         opts.n_subregions = 1
+    if opts.larsen_scenario:
+        opts.larsen_expected_customers, _, width = scenario_parameters(opts.larsen_scenario)
+        supported_problems = ('pdtrp',) if width is None else ('pdtrptw', 'pdctrptw')
+        if opts.problem not in supported_problems:
+            parser.error(f'--larsen-scenario {opts.larsen_scenario} requires --problem {" or ".join(supported_problems)}')
+        if opts.eval_mode == 'MSA':
+            parser.error('--larsen-scenario requires recursive validation because MSA uses a fixed customer count')
+        if width is not None:
+            opts.time_window_scenario = width
+            if opts.larsen_scenario == saved.get('larsen_scenario'):
+                for bound in ('min_time_window', 'max_time_window'):
+                    if getattr(opts, bound) is None:
+                        setattr(opts, bound, saved.get(bound))
+        if opts.min_dod is None:
+            opts.min_dod = saved.get('min_dod', 0.0)
+        if opts.max_dod is None:
+            opts.max_dod = saved.get('max_dod', 1.0)
+        if not 0 <= opts.min_dod <= opts.max_dod <= 1:
+            parser.error('Larsen nominal DoD bounds must satisfy 0 <= min_dod <= max_dod <= 1')
+    else:
+        if opts.min_dod is None:
+            opts.min_dod = 0.2
+        if opts.max_dod is None:
+            opts.max_dod = 0.8
+    validate_time_window_arguments(parser, opts)
     if opts.tanh_clipping is None:
         opts.tanh_clipping = saved.get('tanh_clipping', 10.)
     if opts.baseline is None:
@@ -330,6 +358,8 @@ def get_options(args=None):
         opts.time_horizon_per_customer = saved.get('time_horizon_per_customer')
     if opts.time_horizon is None:
         opts.time_horizon = 8.0  # Legacy fallback; per-customer scaling overrides it.
+    if opts.larsen_scenario and opts.time_horizon_per_customer is not None:
+        parser.error('--larsen-scenario requires a fixed call horizon')
     try:
         validate_hours_per_customer(opts.time_horizon_per_customer)
         if not math.isfinite(opts.time_horizon) or opts.time_horizon <= 0:
@@ -381,7 +411,8 @@ def get_options(args=None):
                         (opts.val_size, opts.val_batch_size)):
         if size < 1 or batch < 1 or size % batch:
             parser.error('Training, rollout and validation sizes must be divisible by their positive batch sizes')
-    if opts.baseline == 'rollout' and opts.min_total != opts.max_total and opts.batch_size % opts.rollout_batch_size:
+    if (opts.baseline == 'rollout' and (opts.larsen_scenario or opts.min_total != opts.max_total)
+            and opts.batch_size % opts.rollout_batch_size):
         parser.error('--rollout_batch_size must divide --batch_size for variable-size training; otherwise baseline batches mix graph sizes')
 
     if opts.accumulation_steps < 1:
@@ -421,9 +452,9 @@ def get_options(args=None):
 
     opts.use_cuda = torch.cuda.is_available() and not opts.no_cuda
     opts.run_name = "{}_{}".format(opts.run_name, time.strftime("%Y%m%dT%H%M%S"))
-    opts.save_dir = os.path.join(
-        opts.output_dir,
-        "{}_{}-{}-{}-{}".format(opts.problem, opts.min_customers, opts.max_customers, opts.min_dod, opts.max_dod),
-        opts.run_name
+    dataset_label = (
+        f"{opts.problem}_larsen-{opts.larsen_scenario}" if opts.larsen_scenario else
+        f"{opts.problem}_{opts.min_customers}-{opts.max_customers}-{opts.min_dod}-{opts.max_dod}"
     )
+    opts.save_dir = os.path.join(opts.output_dir, dataset_label, opts.run_name)
     return opts

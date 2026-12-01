@@ -1,5 +1,74 @@
 # Training PDCTRPTW on revealed customers
 
+## Larsen Poisson-arrival pilot
+
+The array runs Chapter 5 A/B/C on PDTRP, then Chapter 7 A/B crossed with
+narrow/wide windows on PDTRPTW and on our PDCTRPTW capacity extension. Each task
+trains a revealed Transformer with PPO for 10 epochs of 3,200 routes at seed 0.
+The current revealed greedy actor supplies the training baseline. Recursive
+greedy validation selects the checkpoint on 128 independent Poisson routes
+at seed 12345. The task then evaluates that checkpoint on all 21 held-out
+dynamism levels from 0% to 100%. Test seed 20 gives 50 routes per level in
+Chapter 5 and 100 per level in Chapter 7.
+
+Use the updated checkout on the HEC and submit from `$HOME`.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/revealed-ppo-larsen.sh" .
+sbatch revealed-ppo-larsen.sh
+```
+
+Logs are in `~/revealed-larsen.ARRAY_ID_TASK.out`. Outputs are under
+`artifacts/revealed-ppo/larsen/ARRAY_ID/PROBLEM/SCENARIO/attempt-0/` in the
+checkout. The `test/` directory contains the dataset, generation manifest,
+nearest-neighbour reference distances and a preview. The `evaluation/`
+directory contains per-DoD route scores, summaries and decision timings.
+Join a policy sample to `test/samples.csv` on its DoD and the
+`group_sample` column. The task also saves the selected checkpoint and
+training history under `models/`.
+
+The horizon is eight hours, with a central depot in a normalized 10 km square,
+40 km/h travel and log-normal service times with mean 3 minutes and variance
+5 minutes squared. Each candidate draws an advance count `a` uniformly from
+0 through the nominal mean `mu`, then draws the immediate count from
+`Poisson(mu - a)`. Conditional on the count, calls are uniform over the
+horizon. Chapter 5 uses nominal means 20, 30 and 40. Chapter 7 uses 40 and
+the nine-cell intensity maps in Figure 7.2 for immediate requests, with
+uniform advance locations. Chapter 7 reuses the Chapter 5 count convention
+and the repository's bounded closing-time sampler because the thesis leaves
+parts of those sampling rules unspecified. Dynamic windows open at call time
+plus travel from the depot. The sampler uses width bounds of 30–90 or 60–180
+minutes and a final closing time of 18:00. The pilot keeps the existing
+normalized distance-plus-lateness training objective. At seed 20, realized
+window widths average about 59 minutes in the narrow cases and 116 minutes
+in the wide cases. Table 7.1 reports 89.1 and 143.7 minutes, respectively.
+
+Training samples the candidate process without exact DoD quotas. Every
+training batch shares one realized customer count, with advance counts drawn
+independently conditional on that total. The realized size varies between
+batches and has no imposed upper bound. This keeps the candidate distribution
+for each route while permitting the existing dense collation. Validation
+uses batch size 1. Test quotas condition on exact realized DoD. For example,
+a 5% group can only contain totals divisible by 20. The fixed-count MSA
+prior is unsuitable for this benchmark.
+
+Use `--larsen-scenario 5-A` through `5-C` or `7-A-narrow`,
+`7-A-wide`, `7-B-narrow` and `7-B-wide` in `run.py`. Optional
+`--min_dod` and `--max_dod` bounds apply to the nominal rate,
+`(mu - a) / mu`, rather than the realized ratio. To export a standalone
+benchmark for an existing checkpoint, run the generator and pass the
+`dod-*.txt` files to `evaluate_trained_policy.py` with matching problem and
+physical-time settings.
+
+```bash
+python generate_larsen_data.py --chapter 7 --scenario B-narrow --problem pdctrptw \
+    --seed 20 --output-dir artifacts/benchmarks/larsen/chapter7-b-narrow-pdctrptw
+```
+
+[Larsen's thesis, Chapters 5 and 7](https://orbit.dtu.dk/files/5261816/imm143.pdf)
+
+## Revealed versus full-graph encoding
+
 The primary comparison is the difference in online greedy route cost between two policies trained from scratch. Each of three seeds initializes a pair of identical capacity-aware Transformers and generates identical instances for the two arms each epoch. The full arm encodes all customers during PPO. The revealed arm masks unannounced tokens in encoder attention and graph pooling, caches embeddings between calls, and records the revealed set independently of action feasibility for PPO replay.
 
 Both arms use 50 customers, uniform training locations, DoD 0.2–0.8, a 10-hour call horizon, wide windows, 200 epochs of 12,800 instances, batch size 256, Adam at 0.0001, and four PPO passes. The objective is distance plus total service-start lateness. Both use the existing batched full-graph greedy **training baseline** for their advantage estimates. This holds the baseline procedure fixed while changing the information available to the actor. Recursive greedy validation selects the lowest equally weighted mean on fixed validation sets at DoD 0.2, 0.5 and 0.8, every two epochs and at the final epoch.

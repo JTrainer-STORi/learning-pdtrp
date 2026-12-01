@@ -10,6 +10,7 @@ import numpy as np
 from problems.pdtrp_tw.state_pdtrptw import StatePDTRPTW
 
 from problems.utils import nearest_neighbor_graph, sample_lognorm, subsample_ortec
+from problems.larsen_generation import populate_training_dataset, scenario_parameters
 from problems.location_generation import assign_request_times, time_and_subregion_generation
 from problems.time_windows import generate_time_windows, resolve_time_window_bounds
 
@@ -113,7 +114,13 @@ class PDTRPTW(object):
         return StatePDTRPTW.initialize(*args, **kwargs)
     
 class PDTRPTWDataset(Dataset):
-    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=1.0, theta=1.0, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, time_window_scenario="wide", min_customers=None, max_customers=None, time_horizon_per_customer=None, randomize_customer_ids=False, shuffled_call_seed=None):
+    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=1.0, theta=1.0, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, time_window_scenario="wide", min_customers=None, max_customers=None, time_horizon_per_customer=None, randomize_customer_ids=False, shuffled_call_seed=None, larsen_scenario=None):
+        if larsen_scenario is not None:
+            if not larsen_scenario.startswith("7-"):
+                raise ValueError("This problem requires a Chapter 7 Larsen scenario")
+            if use_ortec is not None or time_horizon_per_customer is not None:
+                raise ValueError("Larsen generation requires synthetic geography and a fixed horizon")
+            _, _, time_window_scenario = scenario_parameters(larsen_scenario)
         min_total, max_total = resolve_node_bounds(
             min_total, max_total, min_customers, max_customers
         )
@@ -231,6 +238,9 @@ class PDTRPTWDataset(Dataset):
                 self.distance_matrix += distance_matrix
                 self.window_starts += window_starts
                 self.window_ends += window_ends
+
+        elif larsen_scenario is not None:
+            populate_training_dataset(self, larsen_scenario, batch_size, num_samples)
 
         else:
             # For now, spatial coordinates of customers will be generated using the subregion method rather than using a seed dataset

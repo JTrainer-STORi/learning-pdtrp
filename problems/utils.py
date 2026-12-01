@@ -204,22 +204,24 @@ def subsample_ortec(instance_file, problem, n_total, time_horizon, speed, latest
     raw_dict = read_vrplib(instance_file)
     return transform_and_subsample_rl_instance(raw_dict, problem, n_total, time_horizon, speed, latest_end, vehicle_capacity, min_trips_required_lb, min_trips_required_ub, n_imm, reaction_time)
 
-def generate_scaled_demands(batch_size, n_total, vehicle_capacity, min_trips_required_lb, min_trips_required_ub, raw_demands=None):
+def generate_scaled_demands(batch_size, n_total, vehicle_capacity, min_trips_required_lb, min_trips_required_ub, raw_demands=None, rng=None):
+    random = np.random if rng is None else rng
 
     # Step 1: Generate raw uniform demands in shape [batch, customers]
     if raw_demands is None:
-        raw_demands = np.random.uniform(
+        raw_demands = random.uniform(
             low=0.1,
             high=vehicle_capacity,
             size=(batch_size, n_total)
         )
 
-    min_trips_required = np.random.randint(min_trips_required_lb, min_trips_required_ub + 1, size=(batch_size, 1))  # shape [batch, 1]
+    randint = np.random.randint if rng is None else rng.integers
+    min_trips_required = randint(min_trips_required_lb, min_trips_required_ub + 1, size=(batch_size, 1))  # shape [batch, 1]
 
     # Step 2: Random target total demand ∈ [(min_trips - 1) * cap, min_trips * cap]
     lower = (min_trips_required - 1) * vehicle_capacity
     upper = min_trips_required * vehicle_capacity
-    target_totals = np.random.uniform(lower, upper, size=(batch_size, 1))  # shape [batch, 1]
+    target_totals = random.uniform(lower, upper, size=(batch_size, 1))  # shape [batch, 1]
 
     # Step 3: Scale each instance's demand vector to match its target total
     current_totals = raw_demands.sum(axis=1, keepdims=True)  # shape [batch, 1]
