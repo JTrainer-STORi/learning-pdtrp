@@ -37,6 +37,8 @@ def get_options(args=None):
     add_skew_presets(geography)
     geography.add_argument('--larsen-scenario', choices=TRAINING_SCENARIOS,
                            help='Use the Larsen Poisson candidate process; DoD bounds apply to the nominal rate')
+    parser.add_argument('--larsen-fixed-count', action='store_true', default=None,
+                        help='Fix the training total at the scenario mean; generated validation remains Poisson')
     geography.add_argument('--ortec-training-locations', nargs='+',
                            help='Sample training coordinates from these ORTEC source files with synthetic dynamics')
     parser.add_argument('--n_subregions', type=int,
@@ -278,6 +280,10 @@ def get_options(args=None):
             setattr(opts, key, value)
     elif opts.n_subregions is None:
         opts.n_subregions = 1
+    if opts.larsen_fixed_count is None:
+        opts.larsen_fixed_count = bool(opts.larsen_scenario and saved.get('larsen_fixed_count', False))
+    if opts.larsen_fixed_count and not opts.larsen_scenario:
+        parser.error('--larsen-fixed-count requires --larsen-scenario')
     if opts.larsen_scenario:
         opts.larsen_expected_customers, _, width = scenario_parameters(opts.larsen_scenario)
         supported_problems = ('pdtrp',) if width is None else ('pdtrptw', 'pdctrptw')
@@ -456,5 +462,7 @@ def get_options(args=None):
         f"{opts.problem}_larsen-{opts.larsen_scenario}" if opts.larsen_scenario else
         f"{opts.problem}_{opts.min_customers}-{opts.max_customers}-{opts.min_dod}-{opts.max_dod}"
     )
+    if opts.larsen_fixed_count:
+        dataset_label += "-fixed-count"
     opts.save_dir = os.path.join(opts.output_dir, dataset_label, opts.run_name)
     return opts

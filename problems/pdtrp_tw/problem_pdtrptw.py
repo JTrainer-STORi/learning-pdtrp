@@ -114,7 +114,7 @@ class PDTRPTW(object):
         return StatePDTRPTW.initialize(*args, **kwargs)
     
 class PDTRPTWDataset(Dataset):
-    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=1.0, theta=1.0, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, time_window_scenario="wide", min_customers=None, max_customers=None, time_horizon_per_customer=None, randomize_customer_ids=False, shuffled_call_seed=None, larsen_scenario=None):
+    def __init__(self, min_total=None, max_total=None, min_dod=0.2, max_dod=0.8, speed=4, time_horizon=8, service_times_mean=3, service_times_var=5, n_subregions=9, arrival_weights=None, arrival_skews=None, min_time_window=None, max_time_window=None, batch_size=128, num_samples=12800, neighbors=20, knn_strat='percentage', filename=None, offset=0, gamma=1.0, theta=1.0, latest_end=2, reaction_time=60, vehicle_capacity=None, min_trips_required_lb=None, min_trips_required_ub=None, use_ortec=None, dimension_scale=1.0, time_window_scenario="wide", min_customers=None, max_customers=None, time_horizon_per_customer=None, randomize_customer_ids=False, shuffled_call_seed=None, larsen_scenario=None, larsen_fixed_count=False):
         if larsen_scenario is not None:
             if not larsen_scenario.startswith("7-"):
                 raise ValueError("This problem requires a Chapter 7 Larsen scenario")
@@ -240,7 +240,7 @@ class PDTRPTWDataset(Dataset):
                 self.window_ends += window_ends
 
         elif larsen_scenario is not None:
-            populate_training_dataset(self, larsen_scenario, batch_size, num_samples)
+            populate_training_dataset(self, larsen_scenario, batch_size, num_samples, larsen_fixed_count)
 
         else:
             # For now, spatial coordinates of customers will be generated using the subregion method rather than using a seed dataset

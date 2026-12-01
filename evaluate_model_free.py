@@ -25,7 +25,7 @@ def parse_args(argv=None):
     parser.add_argument("--num-samples", type=int, default=100)
     parser.add_argument(
         "--method",
-        choices=("nearest_neighbour", "first_come_first_served"),
+        choices=("nearest_neighbour", "first_come_first_served", "earliest_deadline"),
         default="nearest_neighbour",
     )
     args = parser.parse_args(argv)
@@ -81,9 +81,17 @@ def first_come_first_served(problem, model_input):
     capacitated environment, the vehicle returns to the depot if the customer
     at the head of the FCFS queue does not fit in its remaining capacity.
     """
+    return priority_queue_route(problem, model_input, model_input["arrival_times"][0])
+
+
+def earliest_deadline(problem, model_input):
+    """Serve the revealed customer with the earliest deadline, reloading if needed."""
+    return priority_queue_route(problem, model_input, model_input["window_ends"][0])
+
+
+def priority_queue_route(problem, model_input, priorities):
     state = problem.make_state(model_input)
     tour = [0]
-    arrival_times = model_input["arrival_times"][0]
 
     while not state.all_finished():
         feasible = ~state.get_mask()[0, 0]
@@ -97,19 +105,17 @@ def first_come_first_served(problem, model_input):
                 "Environment has unfinished work but no revealed customer"
             )
 
-        priorities = arrival_times.clone()
-        priorities[~known_unvisited] = float("inf")
-        queue_head = torch.argmin(priorities)
+        queue_head = priorities.masked_fill(~known_unvisited, float("inf")).argmin()
 
         if feasible[queue_head]:
             selected = queue_head.view(1)
         elif feasible[0]:
             # The queue head is known but does not fit in the remaining
-            # capacity. Reload rather than serving a later arrival first.
+            # capacity. Reload before serving the highest-priority customer.
             selected = torch.zeros(1, dtype=torch.long)
         else:
             raise RuntimeError(
-                "FCFS queue head is infeasible and the depot is unavailable"
+                "Queue head is infeasible and the depot is unavailable"
             )
 
         state = state.update(selected)
@@ -127,11 +133,11 @@ def first_come_first_served(problem, model_input):
 def main():
     args = parse_args()
     if (
-        args.method == "first_come_first_served"
+        args.method == "earliest_deadline"
         and args.problem not in ("pdtrptw", "pdctrptw")
     ):
         raise ValueError(
-            "FCFS evaluation is intended for pdtrptw and pdctrptw"
+            "Earliest-deadline evaluation requires pdtrptw or pdctrptw"
         )
     problem = load_problem(args.problem)
     dataset_kwargs = {
@@ -146,6 +152,7 @@ def main():
     heuristic = {
         "nearest_neighbour": nearest_neighbour,
         "first_come_first_served": first_come_first_served,
+        "earliest_deadline": earliest_deadline,
     }[args.method]
     for index in range(len(dataset)):
         item = dataset[index]

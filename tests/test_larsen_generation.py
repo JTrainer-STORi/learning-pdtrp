@@ -7,6 +7,8 @@ import pytest
 import torch
 
 import generate_larsen_data
+from evaluate_msa_ortools import sample_larsen_future
+from evaluate_model_free import earliest_deadline
 from options import get_options
 from problems import PDCTRPTW, PDTRP, PDTRPTW
 from problems.larsen_generation import (
@@ -196,3 +198,65 @@ def test_chapter7_benchmark_exports_native_capacitated_dataset(tmp_path):
         assert 100 * calls.gt(0).sum() == level * len(calls)
         assert len(sample["tour_nodes"]) + 1 == len(sample["visit_times"])
         assert set(sample["tour_nodes"].tolist()) == set(range(len(calls) + 1))
+
+
+def test_fixed_count_control_matches_validation_prior():
+    argv = [
+        "--problem", "pdtrptw", "--larsen-scenario", "7-B-narrow",
+        "--training-data-seed", "10", "--epoch_size", "48", "--batch_size", "4",
+        "--rollout_batch_size", "4", "--val_size", "8",
+    ]
+    poisson = get_options(argv)
+    fixed = get_options([*argv, "--larsen-fixed-count"])
+    fitted = make_training_dataset(PDTRPTW, fixed, 0)
+    assert {len(nodes) for nodes in fitted.all_nodes} == {41}
+    assert len({np.count_nonzero(calls) for calls in fitted.arrival_times}) > 1
+    reference = make_validation_datasets(PDTRPTW, poisson)[0]
+    control_validation = make_validation_datasets(PDTRPTW, fixed)[0]
+    for left, right in zip(reference, control_validation, strict=True):
+        for key in left:
+            torch.testing.assert_close(left[key], right[key])
+
+
+def test_poisson_msa_future_uses_only_revealed_count(monkeypatch):
+    first = {"arrival_times": torch.tensor([[0.0, 0.0, 0.0, 120.0, 480.0]]),
+             "time_horizon": torch.tensor([480.0])}
+    second = dict(first, arrival_times=torch.tensor([[0.0, 0.0, 0.0, 400.0]]))
+    observed_rates = []
+
+    def draw_count(rate):
+        observed_rates.append(rate)
+        return 4
+
+    monkeypatch.setattr(np.random, "poisson", draw_count)
+    rng_state = np.random.get_state()
+    try:
+        windows = []
+        for actual in (first, second):
+            state = type("ObservedState", (), {
+                "cur_times": torch.tensor([240.0]),
+                "not_arrived_": actual["arrival_times"].gt(0).unsqueeze(1),
+            })
+            np.random.seed(8)
+            windows.append(sample_larsen_future("5-A", actual, state, 3, 9))
+    finally:
+        np.random.set_state(rng_state)
+    assert observed_rates == [9.0, 9.0]
+    assert (windows[0]["arrival_times"] > 240).all()
+    assert (windows[0]["arrival_times"] <= 480).all()
+    for key in windows[0]:
+        torch.testing.assert_close(windows[0][key], windows[1][key])
+
+
+def test_earliest_deadline_reloads_for_urgent_customer():
+    coords = torch.tensor([[[0., 0.], [.1, 0.], [.2, 0.], [.3, 0.]]])
+    actual = {
+        "all_nodes": coords, "distance_matrix": torch.cdist(coords, coords),
+        "arrival_times": torch.zeros(1, 4), "service_times": torch.zeros(1, 4),
+        "window_starts": torch.zeros(1, 4), "window_ends": torch.tensor([[0., 10., 20., 30.]]),
+        "speed": torch.tensor([1.]), "time_horizon": torch.tensor([480.]),
+        "latest_end": torch.tensor([120.]), "graph": torch.zeros(1, 4, 4, dtype=torch.bool),
+        "vehicle_capacity": torch.tensor([1.]), "demand": torch.tensor([[0., .6, .6, .4]]),
+    }
+    tour, _ = earliest_deadline(PDCTRPTW, actual)
+    assert tour.tolist() == [[0, 1, 0, 2, 3]]

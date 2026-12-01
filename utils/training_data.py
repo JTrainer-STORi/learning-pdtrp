@@ -27,6 +27,7 @@ def training_dataset_options(opts):
     }
     if getattr(opts, "larsen_scenario", None):
         options["larsen_scenario"] = opts.larsen_scenario
+        options["larsen_fixed_count"] = getattr(opts, "larsen_fixed_count", False)
     return options
 
 
@@ -44,6 +45,8 @@ def make_validation_datasets(problem, opts):
         for source in sources:
             generated = not isinstance(source, str)
             options = training_dataset_options(opts)
+            if larsen:
+                options["larsen_fixed_count"] = False
             if validation_weight is not None:
                 options["gamma"] = validation_weight
             options.update(

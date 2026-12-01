@@ -81,8 +81,8 @@ def request_features(advance, dynamic, rng, *, weights=None, horizon=480.0,
     return coords * scale, calls, service
 
 
-def populate_training_dataset(dataset, scenario, batch_size, num_samples):
-    """Populate the native datasets with dense, same-size Poisson batches."""
+def populate_training_dataset(dataset, scenario, batch_size, num_samples, fixed_count=False):
+    """Populate dense Larsen batches, optionally fixing the daily total."""
     expected, weights, width = scenario_parameters(scenario)
     candidates = tuple(
         advance for advance in range(expected + 1)
@@ -92,7 +92,10 @@ def populate_training_dataset(dataset, scenario, batch_size, num_samples):
         raise ValueError("The nominal DoD range must include a multiple of 1 / expected_customers")
     depot = np.full(2, dataset.dimension_scale / 2)
     for _ in range(num_samples // batch_size):
-        advance_counts, total = draw_batch_counts(expected, candidates, batch_size, np.random)
+        if fixed_count:
+            advance_counts, total = np.random.choice(candidates, size=batch_size), expected
+        else:
+            advance_counts, total = draw_batch_counts(expected, candidates, batch_size, np.random)
         for advance in advance_counts:
             coords, calls, service = request_features(
                 advance, total - advance, np.random, weights=weights,

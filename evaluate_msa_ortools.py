@@ -34,9 +34,10 @@ from utils.solver_budgets import (
     run_solver_budget_sweep,
     validate_solver_budget_arguments,
 )
+from problems.larsen_generation import TRAINING_SCENARIOS, request_features, scenario_parameters
 from problems.location_generation import skew_spatio_temporal_options
 from problems.utils import generate_scaled_demands, read_vrplib, sample_ortec_customer_indices
-from problems.time_windows import add_time_window_arguments, validate_time_window_arguments
+from problems.time_windows import add_time_window_arguments, generate_time_windows, validate_time_window_arguments
 from problems.ortec_locations import load_ortec_locations, make_ortec_location_dataset
 
 
@@ -679,6 +680,38 @@ def solve_scenario(
     return result(solution, termination_reason, tracker)
 
 
+def sample_larsen_future(scenario, actual, state, min_trips, max_trips):
+    """Draw the remaining Poisson process from the revealed request history."""
+    expected, weights, width = scenario_parameters(scenario)
+    current_time = float(state.cur_times.item())
+    horizon = float(actual["time_horizon"].item())
+    remaining = max(horizon - current_time, 0.0)
+    revealed = ~state.not_arrived_[0, 0, 1:]
+    advance = int((actual["arrival_times"][0, 1:][revealed] == 0).sum())
+    future = np.random.poisson(max(expected - advance, 0) * remaining / horizon)
+    coords, calls, _ = request_features(
+        0, future, np.random, weights=weights, horizon=remaining, service_mean=0.0, service_std=0.0,
+    )
+    calls += current_time
+    sampled = {"all_nodes": torch.as_tensor(coords, dtype=torch.float32),
+               "arrival_times": torch.from_numpy(calls)}
+    if width is not None:
+        depot = actual["all_nodes"][0, 0].numpy()
+        depot_travel = np.linalg.norm(coords - depot, axis=1) / float(actual["speed"].item())
+        starts, ends = generate_time_windows(
+            calls, depot_travel, float(actual["min_time_window"]), float(actual["max_time_window"]),
+            horizon + float(actual["latest_end"]),
+        )
+        sampled.update(window_starts=starts, window_ends=ends)
+    if future and "vehicle_capacity" in actual:
+        # Scale demand by the simulated day size. The observed customer demands
+        # stay fixed in make_scenario.
+        simulated_total = int(revealed.sum()) + future
+        demand = generate_scaled_demands(1, simulated_total, 1.0, min_trips, max_trips)[0]
+        sampled["demand"] = demand[-future:]
+    return sampled
+
+
 def make_scenario(
     problem,
     problem_name,
@@ -696,10 +729,13 @@ def make_scenario(
     *,
     shuffled_calls=False,
     skew_v2=False,
+    larsen_scenario=None,
     include_coordinates=False,
 ):
     service_mean, service_std = service_time_parameters(actual)
-    if ortec is not None:
+    if larsen_scenario:
+        sampled = sample_larsen_future(larsen_scenario, actual, state, min_trips, max_trips)
+    elif ortec is not None:
         if ortec.get("locations_only", False):
             sampled = sample_ortec_location_scenario(
                 ortec, problem, actual, n_total, dod, min_trips, max_trips
@@ -957,8 +993,11 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
     improvement_count = 0
     termination_counts = Counter()
     geography = {}
+    larsen = getattr(args, "larsen_scenario", None)
     if getattr(args, "skew_spatio_temporal_v2", False):
         geography = dict(skew_v2=True, shuffled_calls=args.shuffle_dynamic_calls)
+    if larsen:
+        geography["larsen_scenario"] = larsen
     while not state.all_finished():
         feasible = ~state.get_mask()[0, 0]
         feasible_customers = feasible.clone()
@@ -976,7 +1015,7 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
                         args.problem,
                         actual,
                         state,
-                        len(item["all_nodes"]),
+                        None if larsen else len(item["all_nodes"]),
                         args.dod,
                         args.min_trips,
                         args.max_trips,
@@ -1064,7 +1103,7 @@ def parse_args(argv=None):
     parser.add_argument("--problem", required=True)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--dod", type=float, required=True)
+    parser.add_argument("--dod", type=float)
     parser.add_argument("--scenarios", type=int, default=10)
     parser.add_argument(
         "--solver-no-improvement-ms", type=int,
@@ -1090,6 +1129,8 @@ def parse_args(argv=None):
         help="Upper trip bound for sampled demand generation; does not cap depot returns",
     )
     geography = parser.add_mutually_exclusive_group()
+    geography.add_argument("--larsen-scenario", choices=TRAINING_SCENARIOS,
+                           help="Sample a Poisson process conditional on the revealed advance count")
     geography.add_argument(
         "--use-ortec",
         help="Legacy ORTEC datasets with the imported road-duration matrix",
@@ -1138,6 +1179,19 @@ def parse_args(argv=None):
     if not np.isfinite(args.dimension_scale) or args.dimension_scale <= 0:
         parser.error("dimension-scale must be finite and positive")
     validate_service_time_arguments(parser, args)
+    if args.larsen_scenario:
+        _, _, width = scenario_parameters(args.larsen_scenario)
+        supported_problems = ("pdtrp",) if width is None else ("pdtrptw", "pdctrptw")
+        if args.problem not in supported_problems:
+            parser.error(f"--larsen-scenario requires --problem {' or '.join(supported_problems)}")
+        if args.dod is not None:
+            parser.error("--larsen-scenario derives its rate from the advance count; omit --dod")
+        if any(value is not None for value in (args.n_subregions, args.arrival_weights, args.arrival_skews)):
+            parser.error("--larsen-scenario sets the arrival geography")
+        if width:
+            args.time_window_scenario = width
+    elif args.dod is None:
+        parser.error("--dod is required when sampling fixed-count scenarios")
     validate_time_window_arguments(parser, args)
     if args.shuffle_dynamic_calls and not args.skew_spatio_temporal_v2:
         parser.error("--shuffle-dynamic-calls requires --skew-spatio-temporal-v2")
@@ -1283,6 +1337,13 @@ def run_evaluation(args):
             **skew_spatio_temporal_options(),
             "randomize_customer_ids": True,
             "shuffle_dynamic_calls": args.shuffle_dynamic_calls,
+        }
+    if args.larsen_scenario:
+        expected, weights, _ = scenario_parameters(args.larsen_scenario)
+        result["distribution"] = "larsen-poisson"
+        result["scenario_arrival_prior"] = {
+            "scenario": args.larsen_scenario, "nominal_expected_customers": expected,
+            "dynamic_region_weights": weights, "rate": "(nominal mean - observed advance count) / horizon",
         }
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

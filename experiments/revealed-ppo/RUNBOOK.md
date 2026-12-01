@@ -67,6 +67,58 @@ python generate_larsen_data.py --chapter 7 --scenario B-narrow --problem pdctrpt
 
 [Larsen's thesis, Chapters 5 and 7](https://orbit.dtu.dk/files/5261816/imm143.pdf)
 
+### Longer Larsen runs and solver baselines
+
+The follow-up keeps all 231 frozen DoD files from HEC job `26592592` and
+verifies their hashes. The GPU array crosses the 11 pilot scenarios with
+seeds 0–2 and two training arms. Both arms train from scratch for 200 epochs
+of 3,200 routes with the pilot's revealed Transformer, actor baseline and
+PPO settings. The Poisson arm retains random daily totals. The fixed-count
+arm draws the same advance-count prior and fixes the immediate count to
+`mu - a`. Both use the same Poisson validation set within each scenario and
+save the validation winner through 10, 50, 100 and 200 completed epochs.
+Each saved winner is evaluated greedily on the full test set.
+
+From `$HOME` on HEC, with the updated checkout, submit the four arrays.
+They can run concurrently.
+
+```bash
+cp "$global_storage/learning-pdtrp"/experiments/revealed-ppo/revealed-ppo-larsen-{long,online,oracle,msa}.sh .
+sbatch revealed-ppo-larsen-long.sh
+sbatch revealed-ppo-larsen-online.sh
+sbatch revealed-ppo-larsen-oracle.sh
+sbatch revealed-ppo-larsen-msa.sh
+```
+
+| Method | Test cohort | Search budget |
+| --- | --- | --- |
+| Nearest neighbour, FCFS and earliest deadline for time windows | Full | Greedy dispatch |
+| Online OR-Tools | First 25 routes per DoD file | 30 ms, 100 ms, 1 s and 5 s per replan |
+| Clairvoyant OR-Tools | Same first 25 | 60 s without improvement, capped at 180 s per route |
+| Poisson MSA with OR-Tools | Same first 25 | 10 parallel scenarios at 1 s per scenario |
+
+Earliest deadline can reload before serving the most urgent revealed
+customer. Online OR-Tools uses mean service times during planning. Poisson
+MSA draws future requests using the nominal count, the observed advance
+count and the time left in the eight-hour calling period. It samples service
+times for all unserved requests and uses the scenario's spatial and
+time-window priors. Its simulated future demands use the simulated day size
+and the pilot's demand generator. Already revealed demands stay fixed.
+The clairvoyant solver sees the complete instance and provides a
+budget-limited reference score.
+
+Outputs are under `artifacts/revealed-ppo/larsen-followup-26592592/`.
+After all arrays complete, join the results by scenario, DoD and sample ID.
+The summary reports separate full-cohort and first-25 comparisons and
+pairs the two training arms within seed at each budget. Use the array job
+IDs printed by `sbatch`.
+
+```bash
+python experiments/revealed-ppo/summarize_larsen_followup.py \
+    artifacts/revealed-ppo/larsen-followup-26592592 \
+    --training TRAIN_JOB --online ONLINE_JOB --oracle ORACLE_JOB --msa MSA_JOB
+```
+
 ## Revealed versus full-graph encoding
 
 The primary comparison is the difference in online greedy route cost between two policies trained from scratch. Each of three seeds initializes a pair of identical capacity-aware Transformers and generates identical instances for the two arms each epoch. The full arm encodes all customers during PPO. The revealed arm masks unannounced tokens in encoder attention and graph pooling, caches embeddings between calls, and records the revealed set independently of action feasibility for PPO replay.
