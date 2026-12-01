@@ -166,6 +166,92 @@ in the routes actually taken.
     artifacts/revealed-ppo/ppo-msa/GPU_ARRAY_ID/cuda
 ```
 
+## Transfer to 100 customers
+
+These jobs run the same 24 validation-selected, 50-customer checkpoints from
+array `26538350` on the existing seed-20 datasets under
+`datasets/{uniform-uniform,ortec-locations}/`. There are 24 files across the
+four problems, the two test families and DoDs 0.2, 0.5 and 0.8. The call
+horizon is 20 hours, preserving the 0.2 hours per customer used at 50.
+The dataset hashes match the archived OR-Tools MSA evaluations. The
+capacity, service and time-window settings come from the established
+100-customer benchmark.
+
+Each device array tests all 100 instances per file with greedy PPO and
+five-scenario PPO-MSA. Each task runs 25 instances so the long evaluations
+are independently schedulable. Uniform and ORTEC scenarios use their
+corresponding geographic priors. Checkpoint, sample offset, device and
+scenario settings are recorded with each result.
+
+After syncing the checkout to HEC, run from your HEC home directory.
+[Lancaster job arrays](https://lancaster-hec.readthedocs.io/en/latest/jobarrays.html)
+· [Lancaster GPU jobs](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo"/hec-ppo-transfer100-{cpu,gpu}.sh .
+sbatch hec-ppo-transfer100-cpu.sh
+sbatch hec-ppo-transfer100-gpu.sh
+```
+
+Results are under `artifacts/revealed-ppo/ppo-transfer100/ARRAY_ID/DEVICE/`.
+From the HEC checkout, replace the two job IDs after the arrays finish.
+The report writes paired objectives, greedy and PPO-MSA timings, and
+CPU/GPU speedups per 25-instance chunk to `cpu-gpu-timing.csv` beside the
+GPU array's `cuda` directory. Greedy timing covers model inference and
+simulation. PPO-MSA timing also includes instance preparation and scenario
+sampling.
+
+```bash
+.venv/bin/python experiments/revealed-ppo/summarize_ppo_msa_timing.py --transfer100 \
+    artifacts/revealed-ppo/ppo-transfer100/CPU_ARRAY_ID/cpu \
+    artifacts/revealed-ppo/ppo-transfer100/GPU_ARRAY_ID/cuda
+```
+
+## Five-hour PDCTRPTW horizon
+
+The six tasks train uniform and skew-v2 policies at a 5-hour call horizon
+with three matched training seeds. They reuse the main-table architecture,
+the 200-epoch budget, the DoD range 0.2–0.8, and the distance-plus-lateness
+objective. The wide 60–180 minute window preset and two-hour closing
+allowance stay fixed. Realized windows are regenerated for the shorter
+horizon with the same customer-specific random draws.
+
+Each task generates its paired 5-hour files from the existing validation seed
+`26415` and test seed `26414`. It verifies the 10-hour file checksums and the
+matched locations, advance requests, service durations, demands and
+relative dynamic call times. Validation uses 64 routes per combination of
+uniform or intact skewed data and DoD. Evaluation uses all 100 routes per
+file at DoDs 0.2, 0.5 and 0.8 for uniform, intact skewed and shuffled skewed
+calls. Each task tests its new checkpoint and the corresponding archived
+checkpoint from job `26538350` on both horizons with greedy dispatch.
+
+After syncing the checkout, run from your HEC home directory. Each task
+requests one GPU by count on `astro`. The archived inputs and checkpoints
+are read from their main-table locations. [Lancaster GPU jobs](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-pdctrptw-5h.sh" .
+sbatch hec-pdctrptw-5h.sh
+```
+
+Results are under `artifacts/revealed-ppo/pdctrptw-5h/ARRAY_ID/`. From the
+checkout, replace `ARRAY_ID` after the array finishes.
+
+```bash
+.venv/bin/python experiments/revealed-ppo/pdctrptw_horizon_study.py summarize \
+    artifacts/revealed-ppo/pdctrptw-5h/ARRAY_ID
+```
+
+`metrics.csv` reports objective, distance, lateness and mean opportunity
+counts per route. With future calls pending, it counts how many decisions
+offer at least two feasible customers or a choice spanning southwest and
+northeast. It also counts those choices when the vehicle can depart
+immediately for the candidate customers. Depot returns are outside the
+customer counts. `paired.csv` compares training horizons and training
+distributions on the same test files. The positive
+`additional_intact_advantage` in `forecast-effect.csv` means skew training
+reduced cost more on intact calls than on shuffled calls.
+
 ## Fine-tune with more weight on lateness
 
 Array tasks 0–2 train with `distance + lateness`. Tasks 3–5 train with `distance + 2 × lateness`. Each pair restores the same seed's actor, Adam state and saved RNG state from `continuation/26517908/seed-SEED/models/*/*/epoch-99.pt`. Both arms run epochs 100–139 with raw decoder scores and the current revealed greedy baseline. The same training weight applies to the sampled and baseline routes in each arm.
