@@ -211,6 +211,32 @@ class CurrentActorBaseline(Baseline):
             self.actor.train(training)
 
 
+class DecisionCostBaseline(Baseline):
+    """Predict the undiscounted remaining objective from detached actor features."""
+
+    def __init__(self, embedding_dim, device):
+        # Give the actor the same sampling RNG stream as the route-credit arm.
+        with torch.random.fork_rng(devices=[]):
+            self.value = torch.nn.Sequential(
+                torch.nn.Linear(2 * embedding_dim + 4, 64), torch.nn.ReLU(), torch.nn.Linear(64, 1),
+            ).to(device)
+
+    def predict(self, features):
+        return self.value(features).squeeze(-1)
+
+    def loss(self, features, cost_to_go, active):
+        return F.mse_loss(self.predict(features)[active] / 10, cost_to_go[active] / 10)
+
+    def get_learnable_parameters(self):
+        return list(self.value.parameters())
+
+    def state_dict(self):
+        return self.value.state_dict()
+
+    def load_state_dict(self, state_dict):
+        self.value.load_state_dict(state_dict)
+
+
 class RolloutBaseline(Baseline):
 
     def __init__(self, model, problem, opts, epoch=0):

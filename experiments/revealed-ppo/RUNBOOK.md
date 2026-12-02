@@ -283,6 +283,68 @@ Online scores are under `solve-SECONDSs/`, oracle scores are in
 Use the recorded file digest and zero-based sample ID to join to the uniform
 PPO results.
 
+## PDTRPTW credit assignment
+
+The array trains three PPO arms from scratch with the same actor, training
+seeds 0–2, and epoch data. It crosses both uniform and skew-v2 training
+families for 18 jobs. Each task trains for 40 epochs with 12,800 instances
+per epoch and four PPO passes. This is a matched pilot at a 40-epoch budget.
+
+| Arm | Advantage and auxiliary target |
+|---|---|
+| `route` | The existing sampled route advantage against the current greedy actor |
+| `decision` | An undiscounted cost-to-go advantage at each decision, using a learned remaining-cost baseline |
+| `rollout` | The same per-decision advantage plus an auxiliary preference between two actions at the same state |
+
+The per-decision arms charge distance on executed travel, positive lateness
+at service start, and the return to the depot at the final visit. These
+costs sum to the existing route objective. Interrupted choices remain in
+the trace and carry subsequent costs. Padding after a route finishes is
+excluded from the PPO and value losses.
+
+The rollout arm labels at most two decisions per collection batch, one on
+each of the first two routes, using the decision with a feasible candidate
+closest to zero slack among states with at least two legal actions. It
+compares the sampled action and the actor's highest-ranked legal
+alternative on the same five sampled futures, with shared sampled service
+times and the same greedy continuation policy. The mean difference in
+remaining distance plus lateness gives a soft preference target
+(sigmoid at one objective unit). The preference loss has weight 1. The
+teacher uses the fixed customer count and observed advance calls to
+configure the scenario prior. The actual unrevealed calls and realized
+service times are hidden.
+
+Use the staged `main-table-26414` bundle. All arms use the same six
+seed-26415 validation files and select the checkpoint with the lowest
+equally weighted validation mean through epoch 40. Evaluation is greedy
+on one CPU thread, on all 100 instances per seed-26414 test file across
+uniform, intact skew, shuffled skew and ORTEC locations at DoD 0.2, 0.5
+and 0.8.
+
+After syncing the checkout, submit from your HEC home directory. The job
+requests one GPU by count on `astro`.
+[Lancaster HEC GPU jobs](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-pdtrptw-credit.sh" .
+sbatch hec-pdtrptw-credit.sh
+```
+
+The array writes `artifacts/revealed-ppo/pdtrptw-credit/ARRAY_ID/`. From the
+checkout, summarize the completed array with its actual ID.
+
+```bash
+.venv/bin/python experiments/revealed-ppo/summarize_pdtrptw_credit.py \
+    artifacts/revealed-ppo/pdtrptw-credit/ARRAY_ID
+```
+
+The summary validates the shared input manifests and pairs greedy test
+routes by checkpoint seed and sample ID. `credit-comparison.csv` reports
+the mean objective and its distance and lateness components, the late-route
+rate, P95, P99, mean of the worst 5%, and greedy route time. `credit-runs.csv`
+records training time, GPU, label count and the selected checkpoint epoch.
+Use the per-seed rows to check how consistently the gains replicate.
+
 ## PPO-MSA on CPU and GPU
 
 Each array has 288 tasks covering all 24 uniform-trained and skew-trained

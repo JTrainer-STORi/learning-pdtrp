@@ -16,7 +16,10 @@ from nets.dynamic_attention_model import DynamicAttentionModel
 from nets.encoders.factory import get_encoder_class
 from nets.critic_network import CriticNetwork
 
-from reinforce_baselines import CurrentActorBaseline, ExponentialBaseline, LearnedBaseline, RolloutBaseline, NoBaseline, WarmupBaseline
+from reinforce_baselines import (
+    CurrentActorBaseline, DecisionCostBaseline, ExponentialBaseline, LearnedBaseline, NoBaseline,
+    RolloutBaseline, WarmupBaseline,
+)
 
 from utils import load_problem, torch_load_cpu
 from utils.training_data import make_validation_datasets
@@ -129,7 +132,9 @@ def run_rl(opts) -> None:
             wandb.watch(model, log='all', log_graph=True)
 
     # Initialize baseline
-    if opts.baseline == 'exponential':
+    if getattr(opts, 'ppo_credit', 'route') != 'route':
+        baseline = DecisionCostBaseline(opts.embedding_dim, opts.device)
+    elif opts.baseline == 'exponential':
         baseline = ExponentialBaseline(opts.exp_beta)
         
     elif opts.baseline == 'rollout':

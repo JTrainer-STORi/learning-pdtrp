@@ -181,6 +181,8 @@ def get_options(args=None):
                         help='Training batches collected with fixed weights per PPO rollout group (default: 4)')
     parser.add_argument('--ppo-clip', type=float, default=None,
                         help='PPO probability ratio clipping threshold (default: 0.2)')
+    parser.add_argument('--ppo-credit', choices=('route', 'decision', 'rollout'), default=None,
+                        help='Use route advantages, per-decision cost-to-go, or cost-to-go with paired rollout targets')
     parser.add_argument('--pomo_batch_size', type=int, default=1,
                         help='Batch size for POMO training, i.e. number of start points per instance')
     parser.add_argument('--lr_model', type=float, default=1e-4, 
@@ -429,11 +431,25 @@ def get_options(args=None):
         parser.error("--baseline_update_every must be at least 1")
 
     for name, default in (('training_algorithm', 'reinforce'), ('ppo_encoding', 'full'), ('ppo_update_epochs', 2),
-                          ('ppo_rollout_batches', 4), ('ppo_clip', 0.2)):
+                          ('ppo_rollout_batches', 4), ('ppo_clip', 0.2), ('ppo_credit', 'route')):
         if getattr(opts, name) is None:
             setattr(opts, name, saved.get(name, default))
     if opts.resume and opts.ppo_encoding != saved.get('ppo_encoding', 'full'):
         parser.error('Resuming requires the original PPO encoding')
+    if opts.resume and opts.ppo_credit != saved.get('ppo_credit', 'route'):
+        parser.error('Resuming requires the original PPO credit method')
+    if opts.ppo_credit != 'route' and (
+        opts.problem != 'pdtrptw' or opts.training_algorithm != 'ppo' or opts.ppo_encoding != 'revealed'
+        or opts.baseline != 'current-revealed' or not opts.use_time_window_slack
+        or not opts.use_time_feature or not opts.scale_times
+    ):
+        parser.error('Per-decision credit requires revealed PDTRPTW PPO with current-revealed baseline and scaled time and slack')
+    if opts.ppo_credit == 'rollout' and (
+        opts.min_total != opts.max_total or opts.skew_version not in (None, 2)
+        or opts.ortec_training_locations or opts.use_ortec or opts.larsen_scenario or custom_locations
+        or opts.min_dod <= 0 or opts.max_dod >= 1
+    ):
+        parser.error('Paired rollout credit requires fixed-size uniform or skew-v2 synthetic training with 0 < DoD < 1')
     current_baselines = ('current-full', 'current-revealed')
     if opts.baseline in current_baselines and opts.training_algorithm != 'ppo':
         parser.error('Current actor baselines require PPO')

@@ -21,6 +21,7 @@ from utils.log_utils import log_values, update_anim
 from utils.data_utils import BatchedRandomSampler, dataset_to_input
 from utils import move_to, count_trailing_zeros
 from utils.training_data import make_training_dataset, training_epoch_seed
+from utils.ppo_credit import DecisionCosts
 
 
 def get_inner_model(model):
@@ -250,7 +251,7 @@ def train_epoch(model, optimizer, baseline, lr_scheduler, epoch, val_datasets, p
 
     ppo_metrics = {}
     if getattr(opts, 'training_algorithm', 'reinforce') == 'ppo':
-        ppo_metrics = train_ppo_epoch(model, optimizer, baseline, train_dataloader, opts)
+        ppo_metrics = train_ppo_epoch(model, optimizer, baseline, train_dataloader, opts, epoch=epoch)
     elif opts.profiler:
         with torch.profiler.profile(
             schedule=torch.profiler.schedule(wait=1, warmup=1, active=3, repeat=1),
@@ -432,7 +433,8 @@ def ppo_policy_loss(new_log_p, old_log_p, advantage, active, clip):
     log_ratio = (new_log_p - old_log_p).masked_fill(~active, 0)
     ratio = log_ratio.exp()
     clipped = ratio.clamp(1 - clip, 1 + clip)
-    advantage = advantage[:, None]
+    if advantage.ndim == 1:
+        advantage = advantage[:, None]
     surrogate = torch.minimum(ratio * advantage, clipped * advantage)
     loss = -surrogate.masked_fill(~active, 0).sum(dim=1).mean()
     with torch.no_grad():
@@ -441,13 +443,20 @@ def ppo_policy_loss(new_log_p, old_log_p, advantage, active, clip):
     return loss, torch.stack((approx_kl, clipped_count, active.sum()))
 
 
-def train_ppo_epoch(model, optimizer, baseline, dataloader, opts):
+def train_ppo_epoch(model, optimizer, baseline, dataloader, opts, epoch=0):
     batches = iter(tqdm(dataloader, disable=opts.no_progress_bar, ascii=True))
     collection_seconds = 0.0
     update_seconds = 0.0
     optimizer_updates = 0
     diagnostics = torch.zeros(3, device=opts.device)
     learned = opts.baseline == 'learned'
+    credit = getattr(opts, 'ppo_credit', 'route')
+    per_decision = credit != 'route'
+    label_rollouts = credit == 'rollout'
+    if label_rollouts:
+        teacher_rng = np.random.default_rng(np.random.SeedSequence([opts.seed, epoch, 203]))
+    teacher_pairs = teacher_updates = 0
+    teacher_loss_total = torch.zeros((), device=opts.device)
     route_totals = torch.zeros(3, device=opts.device, dtype=torch.float64)
     route_count = 0
     baseline_losses = torch.zeros((), device=opts.device)
@@ -461,7 +470,11 @@ def train_ppo_epoch(model, optimizer, baseline, dataloader, opts):
                 data, baseline_cost = baseline.unwrap_batch(batch)
                 inputs = dataset_to_input(data, opts.problem, opts.device)
                 mode = 'revealed' if getattr(opts, 'ppo_encoding', 'full') == 'revealed' else 'masked'
-                rollout = model(inputs, mode=mode, record_decisions=True, return_baseline_features=learned)
+                extras = {}
+                if per_decision:
+                    observer = DecisionCosts(inputs, label_rollouts)
+                    extras['decision_observer'] = observer
+                rollout = model(inputs, mode=mode, record_decisions=True, return_baseline_features=learned, **extras)
                 cost, old_log_p, trace = rollout[:3]
                 if group_start == 0 and not rollout_group:
                     # Estimate entropy from the sampled actions before any updates this epoch.
@@ -471,15 +484,28 @@ def train_ppo_epoch(model, optimizer, baseline, dataloader, opts):
                     relative_entropy = None
                     if entropy_decisions:
                         relative_entropy = (-old_log_p[choices] / legal[choices].log()).mean().item()
-                if learned:
+                value_targets = pairs = None
+                if per_decision:
+                    features, remaining = observer.targets()
+                    predictions = baseline.predict(features)
+                    advantage = predictions - remaining
+                    baseline_cost = predictions[:, 0]
+                    value_targets = features, remaining
+                    if label_rollouts:
+                        pairs = observer.rollout_pairs(model, inputs, trace, teacher_rng, opts.skew_version == 2)
+                        if pairs is not None:
+                            teacher_pairs += pairs[0].numel()
+                elif learned:
                     baseline_cost, _ = baseline.eval(rollout[3], cost, inputs['all_nodes'].size(1) - 1)
                 elif baseline_cost is None:
                     baseline_cost, _ = baseline.eval(inputs, cost)
                 else:
                     baseline_cost = move_to(baseline_cost, opts.device)
-                advantage = baseline_cost - cost
-                rollout_group.append((inputs, old_log_p, advantage, trace, cost))
-                route_totals += torch.stack((cost.sum(), advantage.sum(), (advantage > 0).sum()))
+                route_advantage = baseline_cost - cost
+                if not per_decision:
+                    advantage = route_advantage
+                rollout_group.append((inputs, old_log_p, advantage, trace, cost, value_targets, pairs))
+                route_totals += torch.stack((cost.sum(), route_advantage.sum(), (route_advantage > 0).sum()))
                 route_count += cost.numel()
         if opts.use_cuda:
             torch.cuda.synchronize(opts.device)
@@ -490,7 +516,7 @@ def train_ppo_epoch(model, optimizer, baseline, dataloader, opts):
             # Shuffle complete batches. Variable sizes and normalization make
             # the original batch grouping part of the policy evaluation.
             for index in torch.randperm(len(rollout_group)).tolist():
-                inputs, old_log_p, advantage, trace, cost = rollout_group[index]
+                inputs, old_log_p, advantage, trace, cost, value_targets, pairs = rollout_group[index]
                 replay = model.score_decisions(inputs, trace, return_baseline_features=learned)
                 new_log_p, features = replay if learned else (replay, None)
                 if optimizer_updates == 0:
@@ -501,6 +527,17 @@ def train_ppo_epoch(model, optimizer, baseline, dataloader, opts):
                     baseline_loss = baseline.loss(features, cost, inputs['all_nodes'].size(1) - 1)
                     baseline_losses += baseline_loss.detach()
                     loss = loss + baseline_loss
+                if value_targets is not None:
+                    baseline_loss = baseline.loss(*value_targets, trace.active)
+                    baseline_losses += baseline_loss.detach()
+                    loss = loss + baseline_loss
+                if pairs is not None:
+                    rows, steps, actions, targets = pairs
+                    logits = model.score_action_pairs(inputs, trace, rows, steps, actions)
+                    pair_loss = torch.nn.functional.binary_cross_entropy_with_logits(logits[:, 0] - logits[:, 1], targets)
+                    teacher_loss_total += pair_loss.detach()
+                    teacher_updates += 1
+                    loss = loss + pair_loss
                 optimizer.zero_grad()
                 loss.backward()
                 clip_grad_norms(optimizer.param_groups, opts.max_grad_norm)
@@ -528,6 +565,11 @@ def train_ppo_epoch(model, optimizer, baseline, dataloader, opts):
     }
     if learned:
         metrics['learned_baseline_loss'] = baseline_losses.item() / optimizer_updates
+    if per_decision:
+        metrics['ppo_remaining_cost_loss'] = baseline_losses.item() / optimizer_updates
+    if label_rollouts:
+        metrics['ppo_rollout_pairs'] = teacher_pairs
+        metrics['ppo_rollout_pair_loss'] = teacher_loss_total.item() / max(teacher_updates, 1)
     print('PPO epoch statistics:', metrics)
     return metrics
 

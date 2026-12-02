@@ -251,7 +251,7 @@ class DynamicAttentionModel(nn.Module):
     def forward(self, input, return_pi=False, return_times=False, mode='masked', pomo_batch_size=1,
                 print_query_times=False, num_scenarios=10, record_decisions=False,
                 return_baseline_features=False, rollout_candidates=0, decision_times=None,
-                rollout_wait_penalty=0.0):
+                rollout_wait_penalty=0.0, decision_observer=None):
         """
             Args:
                 input: Dictionary containing input data
@@ -296,6 +296,8 @@ class DynamicAttentionModel(nn.Module):
         self.mode = mode
         if return_baseline_features and (mode != 'masked' or isinstance(self.embedder, IncrementalUpdateEncoder)):
             raise ValueError('Baseline features require a cached masked encoding')
+        if decision_observer is not None and (not record_decisions or mode != 'revealed'):
+            raise ValueError('Decision observers require revealed decision recording')
         baseline_output = ()
         decisions = None
         if record_decisions:
@@ -329,7 +331,8 @@ class DynamicAttentionModel(nn.Module):
                 baseline_output = (embeddings.detach().mean(dim=1),)
 
             log_p, pi, visit_times = self._inner(
-                input, embeddings, pomo_batch_size, print_query_times=print_query_times, decisions=decisions)
+                input, embeddings, pomo_batch_size, print_query_times=print_query_times, decisions=decisions,
+                decision_observer=decision_observer)
 
         elif self.mode == 'recursive' or self.mode == 'recursive_plus_removal':
 
@@ -385,7 +388,8 @@ class DynamicAttentionModel(nn.Module):
         # Calculate log_likelihood
         return log_p.sum(1)
 
-    def _inner(self, input, embeddings, pomo_batch_size=1, print_query_times=False, decisions=None):
+    def _inner(self, input, embeddings, pomo_batch_size=1, print_query_times=False, decisions=None,
+               decision_observer=None):
         # create lists to track the log probabilities and the selected nodes
         outputs = []
         sequences = []
@@ -483,7 +487,10 @@ class DynamicAttentionModel(nn.Module):
                 previously_pending = state.not_arrived_.clone()
 
             #update problem state
-            state = state.update(selected)
+            next_state = state.update(selected)
+            if decision_observer is not None:
+                decision_observer(state, next_state, decisions[-1], fixed.node_embeddings, log_p)
+            state = next_state
 
             # if we're using the decoder LSTM, we need to input any arrivals that occurred to it
             if self.use_arrival_lstm:
@@ -556,9 +563,20 @@ class DynamicAttentionModel(nn.Module):
         return self._score_decision_chunk(fixed, chunk)
 
     def _score_decision_chunk(self, fixed, trace):
+        return self._decision_log_probs(fixed, trace).gather(2, trace.actions.unsqueeze(-1)).squeeze(-1)
+
+    def _decision_log_probs(self, fixed, trace):
         context = self._step_context(fixed.node_embeddings, trace.current_node, trace.time, trace.capacity)
-        log_p = self._decode_log_p(fixed, context, trace.mask, trace.slack, lookahead=trace.lookahead)
-        return log_p.gather(2, trace.actions.unsqueeze(-1)).squeeze(-1)
+        return self._decode_log_p(fixed, context, trace.mask, trace.slack, lookahead=trace.lookahead)
+
+    def score_action_pairs(self, inputs, trace, rows, steps, actions):
+        """Score two actions at each recorded revealed state."""
+        tokens = self._init_embed({key: value[rows] for key, value in inputs.items()})
+        visible = trace.visible[rows, steps]
+        embeddings = self.embedder(tokens, node_mask=visible)
+        fixed = self._precompute(embeddings, visible=visible)
+        states = DecisionTrace(*(field[rows, steps][:, None] if field is not None else None for field in trace))
+        return self._decision_log_probs(fixed, states)[:, 0].gather(1, actions)
     
     def _inner_recursive(self, input, print_query_times=False, rollout_candidates=0, decision_times=None,
                          rollout_wait_penalty=0.0):
