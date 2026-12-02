@@ -238,6 +238,51 @@ The first array covers the 12 skewed and shuffled-call cells. Each task uses the
 
 The skewed results go under `artifacts/revealed-ppo/skew-baselines/ARRAY_ID/oracle-online-seeded/`. The seed-20 results go under `results/oracle-online-seeded/ARRAY_ID/`. The new columns in `samples.csv` give the online seed source, its distance, distance saved and the source of the final route. A zero saving means the oracle matched the best online result supplied for that instance.
 
+### Solver baselines on uniform test data
+
+These arrays use the 12 uniform 50-customer files already staged in
+`artifacts/revealed-ppo/data/main-table-26414/test/`. Each array evaluates
+all 100 instances for each problem and DoD (0.2, 0.5 and 0.8). Each task
+verifies the input against `uniform-26414-test50.sha256`, which records the
+same file hashes as the PPO-MSA benchmark.
+
+Use the same solve budgets as the skewed comparison. Online OR-Tools gets
+30 ms, 100 ms, 1 s and 5 s per replan. The four MSA arrays use 5, 10 or 20
+scenarios at 1 s per scenario and 10 scenarios at 5 s per scenario. MSA
+samples uniform locations, uniform dynamic call times and service durations
+at scenario seed 0. The single-core online and oracle jobs use `serial`.
+Each MSA task uses `parallel` with one worker per scenario plus one parent
+core. [Lancaster HEC job arrays](https://lancaster-hec.readthedocs.io/en/latest/jobarrays.html)
+· [Lancaster HEC parallel jobs](https://lancaster-hec.readthedocs.io/en/latest/parallel.html)
+
+After syncing the checkout, submit from your HEC home directory.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo"/revealed-ppo-uniform-*.sh .
+sbatch revealed-ppo-uniform-online.sh
+sbatch revealed-ppo-uniform-msa-k5-1s.sh
+sbatch revealed-ppo-uniform-msa-k10-1s.sh
+sbatch revealed-ppo-uniform-msa-k20-1s.sh
+sbatch revealed-ppo-uniform-msa-k10-5s.sh
+```
+
+Once the online array finishes, submit the oracle. Each solve uses 60 s
+without strict improvement. For PDTRP and PDCTRP, the oracle obeys forced
+waiting and uses the shortest validated route from the saved online budgets
+as a starting candidate. Each of those cells finds its newest completed
+online result automatically.
+
+```bash
+sbatch revealed-ppo-uniform-oracle.sh
+```
+
+Results go to
+`artifacts/revealed-ppo/uniform-baselines/ARRAY_ID/METHOD/PROBLEM/dod-DOD/`.
+Online scores are under `solve-SECONDSs/`, oracle scores are in
+`samples.csv`, and MSA scores are in `results.solve-SECONDSs.json`.
+Use the recorded file digest and zero-based sample ID to join to the uniform
+PPO results.
+
 ## PPO-MSA on CPU and GPU
 
 Each array has 288 tasks covering all 24 uniform-trained and skew-trained
