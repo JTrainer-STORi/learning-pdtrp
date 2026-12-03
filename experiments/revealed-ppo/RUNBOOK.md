@@ -287,8 +287,8 @@ PPO results.
 
 The array trains three PPO arms from scratch with the same actor, training
 seeds 0–2, and epoch data. It crosses both uniform and skew-v2 training
-families for 18 jobs. Each task trains for 40 epochs with 12,800 instances
-per epoch and four PPO passes. This is a matched pilot at a 40-epoch budget.
+families for 18 jobs. Each task uses 12,800 instances per epoch and four PPO
+passes. The pilot trains for 40 epochs and the follow-up trains for 200.
 
 | Arm | Advantage and auxiliary target |
 |---|---|
@@ -316,14 +316,24 @@ service times are hidden.
 
 Use the staged `main-table-26414` bundle. All arms use the same six
 seed-26415 validation files and select the checkpoint with the lowest
-equally weighted validation mean through epoch 40. Evaluation is greedy
-on one CPU thread, on all 100 instances per seed-26414 test file across
-uniform, intact skew, shuffled skew and ORTEC locations at DoD 0.2, 0.5
-and 0.8.
+equally weighted validation mean observed by the end of the training budget.
+Evaluation is greedy on one CPU thread, on all 100 instances per seed-26414
+test file across uniform, intact skew, shuffled skew and ORTEC locations at
+DoD 0.2, 0.5 and 0.8.
 
-After syncing the checkout, submit from your HEC home directory. The job
-requests one GPU by count on `astro`.
+### Submit the 200-epoch comparison
+
+After syncing the checkout, submit from your HEC home directory. The 200-epoch
+array requests one GPU per task by count on `astro` with a 20-hour wall limit.
+Each run sees 2,560,000 training instances and takes 40,000 optimizer steps.
 [Lancaster HEC GPU jobs](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-pdtrptw-credit-200.sh" .
+sbatch hec-pdtrptw-credit-200.sh
+```
+
+Use the pilot launcher for a new 40-epoch comparison.
 
 ```bash
 cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-pdtrptw-credit.sh" .
@@ -338,12 +348,14 @@ checkout, summarize the completed array with its actual ID.
     artifacts/revealed-ppo/pdtrptw-credit/ARRAY_ID
 ```
 
-The summary validates the shared input manifests and pairs greedy test
-routes by checkpoint seed and sample ID. `credit-comparison.csv` reports
-the mean objective and its distance and lateness components, the late-route
-rate, P95, P99, mean of the worst 5%, and greedy route time. `credit-runs.csv`
-records training time, GPU, label count and the selected checkpoint epoch.
-Use the per-seed rows to check how consistently the gains replicate.
+The summary reads the epoch budget from the array and checks that all arms
+completed it with matched epoch data seeds. It validates the shared input
+manifests and pairs greedy test routes by checkpoint seed and sample ID.
+`credit-comparison.csv` reports the mean objective and its distance and
+lateness components, the late-route rate, P95, P99, mean of the worst 5%,
+and greedy route time. `credit-runs.csv` records training time, GPU, label
+count and the selected checkpoint epoch. Use the per-seed rows to check how
+consistently the gains replicate.
 
 ## PPO-MSA on CPU and GPU
 
@@ -468,6 +480,66 @@ sampling.
     artifacts/revealed-ppo/ppo-transfer100/CPU_ARRAY_ID/cpu \
     artifacts/revealed-ppo/ppo-transfer100/GPU_ARRAY_ID/cuda
 ```
+
+## Direct training at 100 and 200 customers
+
+The 100-customer array trains PDTRP, PDCTRP, PDTRPTW and PDCTRPTW from
+scratch with seeds 0–2. The optional 200-customer pilot runs PDTRP and
+PDCTRPTW with seed 0 to measure the cost of training at that size. Customer
+counts exclude the depot and are fixed throughout training. Both arrays
+use uniform locations and call times, DoD 0.2–0.8, and the main-table
+revealed-PPO configuration with raw decoder scores, the current revealed
+greedy baseline, four PPO passes and Adam at 0.0001. The time-window models
+use wide windows, deadline slack, action lookahead and distance plus
+service-start lateness. PDCTRPTW uses the capacity-aware lookahead.
+
+| Customers | Call horizon | Epochs | Instances per epoch | Batch size | Best-validation milestones | HEC limit |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100 | 20 h | 100 | 6,400 | 128 | 20, 50, 100 | 24 h |
+| 200 | 40 h | 20 | 3,200 | 64 | 5, 10, 20 | 12 h |
+
+The smaller batches keep 50 batches per epoch and roughly the same number
+of customer visits per epoch as the 50-customer main-table runs. Attention
+and PPO replay still cost more at larger sizes. The launcher uses the
+established 0.2 hours per customer and the existing service-time, speed,
+capacity and time-window settings. Validation uses a separate fixed seed
+and 64 uniform instances at each of DoDs 0.2, 0.5 and 0.8. It runs every
+five epochs and selects on equally weighted mean greedy cost.
+
+The 100-customer array checks and reuses the six archived seed-20 test
+files per problem across uniform and ORTEC locations. The 200-customer
+pilot generates three uniform test files per problem using seed `26416`.
+Each test file has 100 routes. Each task evaluates its validation-selected
+model and the corresponding uniform-trained 50-customer checkpoint
+from array `26538350` on the same routes, using single-threaded CPU greedy
+dispatch. The transfer checkpoint was selected through 200 training
+epochs. This comparison measures the practical gain over deploying the
+archived model directly, with different training route budgets.
+
+After syncing the checkout, run from HEC home. Each task requests one
+GPU by count on `astro`. [Lancaster GPU jobs](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-ppo-train100.sh" .
+sbatch hec-ppo-train100.sh
+```
+
+The optional 200-customer pilot has its own submission command. Run it
+from HEC home when ready.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/revealed-ppo/hec-ppo-train200-pilot.sh" .
+sbatch hec-ppo-train200-pilot.sh
+```
+
+Outputs are in `artifacts/revealed-ppo/train-N/ARRAY_ID/PROBLEM/seed-SEED/`.
+`paired.csv` reports the route-paired cost change, distance, lateness,
+tail cost and latency by test file. Negative objective change favours
+the model trained at the test size. `models/` contains milestone models
+and periodic training checkpoints. Its `history.csv` records epoch time,
+validation cost and peak GPU allocation as training progresses. On
+completion the task copies the history and selection metadata to the case
+directory and writes the paired test results.
 
 ## Five-hour PDCTRPTW horizon
 

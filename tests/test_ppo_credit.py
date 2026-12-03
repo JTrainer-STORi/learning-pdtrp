@@ -1,5 +1,6 @@
 import csv
 from pathlib import Path
+from runpy import run_path
 
 import numpy as np
 import pytest
@@ -13,6 +14,18 @@ from run import run_rl
 from tests.test_time_window_slack import inputs
 from utils import load_model
 from utils.ppo_credit import DecisionCosts, paired_cost_gap
+
+
+def test_credit_report_checks_checkpoint_across_hec_mount_aliases():
+    repo = Path(__file__).resolve().parents[1]
+    report = run_path(str(repo / 'experiments/revealed-ppo/summarize_pdtrptw_credit.py'))
+    checkpoint_id = report['checkpoint_id']
+    suffix = 'artifacts/revealed-ppo/pdtrptw-credit/42/route/uniform-uniform/seed-0/models/run/best.pth'
+    manifest = '/mmfs1/storage/users/example/learning-pdtrp/' + suffix
+    checksum = '/storage/hpc/02/example/learning-pdtrp/' + suffix
+    assert checkpoint_id(manifest) == checkpoint_id(checksum)
+    assert checkpoint_id(manifest) != checkpoint_id(checksum.replace('/seed-0/', '/seed-1/'))
+    assert checkpoint_id(manifest) != checkpoint_id(checksum.replace('/42/', '/43/'))
 
 
 def actor():

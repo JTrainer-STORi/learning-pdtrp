@@ -20,7 +20,6 @@ TESTS = {
 }
 DODS = ('0.2', '0.5', '0.8')
 SEEDS = (0, 1, 2)
-EPOCHS = 40
 SAMPLES = 100
 TIE = 1e-5
 
@@ -44,32 +43,49 @@ def checked_settings(path, expected):
     return recorded
 
 
+def checkpoint_id(path):
+    """Identify the checkpoint independently of its HEC storage mount."""
+    parts = Path(path).parts
+    return parts[parts.index('pdtrptw-credit'):]
+
+
 def collect(root):
+    reference = root / 'route' / TRAINING[0] / 'seed-0' / 'args.json'
+    epochs = json.loads(reference.read_text())['n_epochs']
+    if type(epochs) is not int or epochs < 1:
+        raise ValueError(f'Invalid epoch budget in {reference}')
     manifests = set()
+    training_seeds = {}
     estimates = {}
     runs = []
     for arm, family, seed in product(ARMS, TRAINING, SEEDS):
         case = root / arm / family / f'seed-{seed}'
         checked_settings(case / 'args.json', {
             'problem': 'pdtrptw', 'ppo_credit': arm, 'seed': seed, 'training_data_seed': 91230 + seed,
-            'n_epochs': EPOCHS, 'epoch_size': 12800, 'ppo_update_epochs': 4, 'training_algorithm': 'ppo',
+            'n_epochs': epochs, 'epoch_size': 12800, 'ppo_update_epochs': 4, 'training_algorithm': 'ppo',
             'min_customers': 50, 'max_customers': 50, 'skew_version': 2 if family == TRAINING[1] else None,
             'ppo_encoding': 'revealed', 'gamma': 1, 'theta': 1,
         })
         history = read_csv(case / 'history.csv')
-        if ([int(row['epoch']) for row in history] != list(range(EPOCHS))
+        if ([int(row['epoch']) for row in history] != list(range(epochs))
                 or any(int(row['training_instances']) != 12800 or int(row['optimizer_updates']) != 200
                        for row in history)):
             raise ValueError(f'Incomplete training history in {case}')
+        data_seeds = tuple(int(row['epoch_data_seed']) for row in history)
+        if training_seeds.setdefault((family, seed), data_seeds) != data_seeds:
+            raise ValueError(f'Training instances differ between arms in {case}')
         labels = sum(int(row.get('ppo_rollout_pairs') or 0) for row in history)
         if arm == 'rollout' and not labels:
             raise ValueError(f'No rollout targets recorded in {case}')
         selection = checked_settings(case / 'selection.json', {
             'rule': 'minimum_unweighted_mean_validation_objective',
-            'checkpoint': f'best-validation-through-{EPOCHS}.pth',
+            'checkpoint': f'best-validation-through-{epochs}.pth',
         })
+        if not 0 <= selection['epoch'] < epochs:
+            raise ValueError(f'Selected checkpoint falls outside the training budget in {case}')
         runs.append({
             'credit': arm, 'training_family': family, 'seed': seed,
+            'training_epochs': epochs,
             'training_instances': sum(int(row['training_instances']) for row in history),
             'epoch_seconds': sum(float(row['epoch_seconds']) for row in history),
             'auxiliary_pairs': labels,
@@ -83,11 +99,13 @@ def collect(root):
         for location in sorted({location for location, _ in TESTS.values()}):
             path = case / 'greedy' / location / 'manifest.json'
             manifest = checked_settings(path, {
-                'problem': 'pdtrptw', 'training_seed': seed, 'checkpoint': selected_checkpoint,
+                'problem': 'pdtrptw', 'training_seed': seed,
                 'rollout_candidates': 0, 'offset': 0, 'num_samples_requested': SAMPLES, 'device': 'cpu',
                 'evaluation_seed': 12346,
                 'dataset_parameters': {'speed': 4, 'time_horizon': 10, 'latest_end': 2},
             })
+            if checkpoint_id(manifest['checkpoint']) != checkpoint_id(selected_checkpoint):
+                raise ValueError(f'Unexpected checkpoint in {path}')
             for recorded in manifest['datasets']:
                 rel = Path(recorded['dataset'])
                 if rel.parent.name != location or recorded['samples'] != SAMPLES:
@@ -155,6 +173,7 @@ def main():
     rows = list(summarize(estimates))
     write_csv(args.array_directory / 'credit-comparison.csv', rows)
     write_csv(args.array_directory / 'credit-runs.csv', run_rows)
+    print(f"Checkpoint selection through {run_rows[0]['training_epochs']} epochs")
     for row in rows:
         if all(row[key] == 'All' for key in ('training_family', 'test_family', 'dod', 'training_seed')):
             print(f"{row['credit']}: {row['mean_objective']:.3f} mean objective "
