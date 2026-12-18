@@ -11,20 +11,27 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from evaluate_model_free import nearest_neighbour
+from evaluate_model_free import cost as route_cost, greedy_customer_route, nearest_neighbour
 from options import get_options
-from problems import PDTRP
+from problems.time_windows import generate_time_windows
 from run import run_rl
 from train import set_decode_type
-from utils import load_model, torch_load_cpu
+from utils import load_model, load_problem, torch_load_cpu
 from utils.data_utils import dataset_to_input
+from utils.time_window_features import action_lookahead_features
 from utils.training_data import training_epoch_seed
 
 
 POOL = Path("artifacts/road-networks/boston/ppo/boston-road-pool.npz")
 TRAIN_ARMS = ("profiled", "shuffled")
 TEST_ARMS = (*TRAIN_ARMS, "shifted")
+VARIANTS = ("pdtrp", "pdctrp", "pdtrptw", "pdctrptw")
+CAPACITATED = ("pdctrp", "pdctrptw")
+WITH_WINDOWS = ("pdtrptw", "pdctrptw")
 HORIZON = 300
+WINDOW_CLOSE = 540
+WINDOW_WIDTHS = (120, 240)
+TOTAL_DEMAND = (2.2, 2.8)
 CUSTOMERS = 50
 ADVANCE = 14
 PROFILES = np.array([
@@ -38,12 +45,13 @@ TEST_SEED = 819573
 
 
 class BostonDays(Dataset):
-    def __init__(self, pool, split, arm, seed, size):
+    def __init__(self, pool, split, arm, seed, size, problem="pdtrp"):
         self.pool = pool
         self.split = split
         self.arm = arm
         self.seed = seed
         self.size = size
+        self.problem = problem
         self.filename = f"Boston {('train', 'validation', 'test')[split]} {arm}"
         self.groups = [
             np.flatnonzero((pool["splits"] == split) & (pool["districts"] == district))
@@ -86,18 +94,41 @@ class BostonDays(Dataset):
 
     def __getitem__(self, index):
         order, releases = self.draw(index)
+        return self.sample(index, order, releases)
+
+    def sample(self, index, order, releases):
         service = torch.full((CUSTOMERS + 1,), 3.)
         service[0] = 0.
-        return dict(
+        travel = self.pool["travel_minutes"][np.ix_(order, order)]
+        sample = dict(
             all_nodes=torch.from_numpy(self.pool["coords"][order]),
             arrival_times=torch.from_numpy(releases),
             service_times=service,
-            distance_matrix=torch.from_numpy(self.pool["travel_minutes"][np.ix_(order, order)]),
+            distance_matrix=torch.from_numpy(travel),
             graph=torch.eye(CUSTOMERS + 1, dtype=torch.bool),
             speed=torch.tensor([1.]),
             time_horizon=torch.tensor([float(HORIZON)]),
             latest_end=torch.tensor([120.]),
         )
+        if self.problem in CAPACITATED:
+            demand_rng = np.random.default_rng([self.seed, self.split, index, 1])
+            weights = demand_rng.uniform(.5, 1.5, CUSTOMERS)
+            demand = demand_rng.uniform(*TOTAL_DEMAND) * weights / weights.sum()
+            sample.update(demand=torch.tensor(np.r_[0, demand], dtype=torch.float32),
+                          vehicle_capacity=torch.tensor([1.]))
+        if self.problem in WITH_WINDOWS:
+            window_rng = np.random.default_rng([self.seed, self.split, index, 2])
+            openings, closings = generate_time_windows(
+                releases[1:], travel[0, 1:], *WINDOW_WIDTHS, WINDOW_CLOSE, rng=window_rng,
+            )
+            sample.update(
+                window_starts=torch.tensor(np.r_[0, openings], dtype=torch.float32),
+                window_ends=torch.tensor(np.r_[0, closings], dtype=torch.float32),
+                latest_end=torch.tensor([float(WINDOW_CLOSE - HORIZON)]),
+                gamma=torch.tensor([1.]), theta=torch.tensor([1.]),
+                service_times_mean=torch.tensor([3.]), service_times_std=torch.tensor([0.]),
+            )
+        return sample
 
 
 def file_hash(path):
@@ -106,8 +137,9 @@ def file_hash(path):
 
 
 def train(args, pool):
+    problem_name = getattr(args, "problem", "pdtrp")
     options = [
-        "--problem", "pdtrp", "--encoder", "transformer", "--normalization", "layer",
+        "--problem", problem_name, "--encoder", "transformer", "--normalization", "layer",
         "--min-customers", str(CUSTOMERS), "--max-customers", str(CUSTOMERS),
         "--min_dod", "0.72", "--max_dod", "0.72",
         "--speed", "60", "--time-horizon", str(HORIZON / 60), "--neighbors", "-1",
@@ -124,6 +156,11 @@ def train(args, pool):
         "--run_name", f"{args.arm}-seed{args.seed}", "--output_dir", str(args.out),
         "--no_tensorboard", "--no_wandb", "--no_videos", "--no_progress_bar",
     ]
+    if problem_name in WITH_WINDOWS:
+        options.extend(("--use-time-window-slack", "--latest_end", str((WINDOW_CLOSE - HORIZON) // 60),
+                        "--min-time-window", str(WINDOW_WIDTHS[0]), "--max-time-window", str(WINDOW_WIDTHS[1])))
+    if problem_name == "pdctrptw":
+        options.append("--use-capacity-aware-lookahead")
     if args.device == "cpu":
         options.append("--no_cuda")
     elif not torch.cuda.is_available():
@@ -138,10 +175,10 @@ def train(args, pool):
         check_resume(args.resume, opts)
 
     def training_data(problem, opts, epoch):
-        return BostonDays(pool, 0, args.arm, training_epoch_seed(opts, epoch), opts.epoch_size)
+        return BostonDays(pool, 0, args.arm, training_epoch_seed(opts, epoch), opts.epoch_size, problem_name)
 
     def validation_data(problem, opts):
-        return [BostonDays(pool, 1, arm, VAL_SEED, opts.val_size) for arm in TRAIN_ARMS]
+        return [BostonDays(pool, 1, arm, VAL_SEED, opts.val_size, problem_name) for arm in TRAIN_ARMS]
 
     run_rl(opts, training_dataset_factory=training_data, validation_dataset_factory=validation_data,
            replay_validation_on_resume=args.resume is not None)
@@ -172,55 +209,116 @@ def check_resume(checkpoint, opts):
     opts.boston_resume_sha256 = file_hash(checkpoint)
 
 
+def window_lookahead(problem, inputs):
+    """Score each revealed customer by a one-step estimate in minutes."""
+    def score(state):
+        features = action_lookahead_features(state, capacity_aware=problem.NAME in CAPACITATED)[0]
+        travel, onward, waiting, late, added_late = features.unbind(-1)
+        return travel + onward + WINDOW_CLOSE * (waiting + late + added_late)
+
+    return greedy_customer_route(problem, inputs, score)
+
+
 @torch.inference_mode()
 def evaluate(args, pool):
-    device = torch.device(args.device)
-    model, config = load_model(str(args.checkpoint))
-    if config["boston_pool_sha256"] != file_hash(args.pool):
-        raise ValueError("Checkpoint was trained on a different road matrix")
-    model.to(device)
-    set_decode_type(model, "greedy")
+    pool_hash = file_hash(args.pool)
+    record = dict(pool_sha256=pool_hash, sample_seed=TEST_SEED, test_size=args.test_size)
+    model = None
+    if args.command == "evaluate":
+        model, config = load_model(str(args.checkpoint))
+        if config["boston_pool_sha256"] != pool_hash:
+            raise ValueError("Checkpoint was trained on a different road matrix")
+        model.to(args.device)
+        set_decode_type(model, "greedy")
+        problem_name = config["problem"]
+        identity = dict(train_arm=config["boston_arm"], seed=config["seed"])
+        record.update(checkpoint=str(args.checkpoint), checkpoint_sha256=file_hash(args.checkpoint))
+    else:
+        problem_name = args.problem
+        identity = dict(train_arm=None, seed=None)
+    if problem_name != "pdtrp":
+        record["problem"] = problem_name
+    problem = load_problem(problem_name)
+    heuristics = []
+    if model is None or args.with_nearest:
+        heuristics.append(nearest_neighbour)
+        if problem_name in WITH_WINDOWS:
+            heuristics.append(window_lookahead)
+
     rows = []
     for arm in TEST_ARMS:
-        data = BostonDays(pool, 2, arm, TEST_SEED, args.test_size)
+        data = BostonDays(pool, 2, arm, TEST_SEED, args.test_size, problem_name)
         for index in range(len(data)):
             stops, calls = data.draw(index)
-            fingerprint = hashlib.sha256(stops.tobytes() + calls.tobytes()).hexdigest()
-            inputs = dataset_to_input(data[index], "pdtrp", device)
-            cost, _, _, tour, times = model(inputs, mode="recursive", return_pi=True, return_times=True)
-            routes = [("ppo", inputs, tour, times, cost.item())]
-            if args.with_nearest:
-                nn_inputs = dataset_to_input(data[index], "pdtrp", torch.device("cpu"))
-                nn_tour, nn_times = nearest_neighbour(PDTRP, nn_inputs)
-                nn_cost = PDTRP.get_costs(nn_inputs, nn_tour)[0].item()
-                routes.append(("nearest_neighbour", nn_inputs, nn_tour, nn_times, nn_cost))
-            for method, actual, route, visits, drive in routes:
-                order = route[0].cpu().numpy()
-                service_starts = torch.as_tensor(visits).flatten().cpu().numpy()[1:-1]
-                releases = calls[order[1:]]
-                legs = actual["distance_matrix"][0].cpu().numpy()[order, np.r_[order[1:], 0]]
-                if (order[0] != 0 or sorted(order[1:]) != list(range(1, CUSTOMERS + 1))
-                        or (service_starts - legs[:-1] + .002 < releases).any()
-                        or abs(legs.sum(dtype=float) - drive) > .002):
-                    raise ValueError("Route failed stop, request revelation or objective verification")
-                sources = stops[order]
-                road_km = pool["road_distance_m"][sources, np.r_[sources[1:], 0]].sum(dtype=float) / 1000
-                zones = pool["districts"][sources[1:]]
-                rows.append(dict(train_arm=config["boston_arm"], seed=config["seed"], test_arm=arm,
-                                 sample=index, fingerprint=fingerprint, method=method,
-                                 driving_minutes=drive, road_km=road_km,
-                                 return_minutes=torch.as_tensor(visits).flatten()[-1].item(),
-                                 request_delay=float(np.mean(service_starts - releases)),
-                                 district_crossings=int(np.count_nonzero(np.diff(zones)))))
-        print(f"Scored {len(data)} {arm} routes for {config['boston_arm']} seed {config['seed']}.", flush=True)
+            sample = data.sample(index, stops, calls)
+            fingerprint = hashlib.sha256(stops.tobytes() + calls.tobytes())
+            for field in ("demand", "window_starts", "window_ends"):
+                if field in sample:
+                    fingerprint.update(sample[field].numpy().tobytes())
+            case = dict(**identity, test_arm=arm, sample=index, fingerprint=fingerprint.hexdigest())
+            if model is not None:
+                inputs = dataset_to_input(sample, problem_name, torch.device(args.device))
+                cost, _, _, tour, times = model(inputs, mode="recursive", return_pi=True, return_times=True)
+                scores = route_metrics(problem_name, pool, stops, sample, tour, times, cost.item())
+                rows.append(dict(**case, method="ppo", **scores))
+            if heuristics:
+                inputs = dataset_to_input(sample, problem_name, torch.device("cpu"))
+                for heuristic in heuristics:
+                    tour, times = heuristic(problem, inputs)
+                    cost = route_cost(problem, problem_name, inputs, tour, times).item()
+                    scores = route_metrics(problem_name, pool, stops, sample, tour, times, cost)
+                    rows.append(dict(**case, method=heuristic.__name__, **scores))
+        print(f"Scored {len(data)} {arm} cases for {problem_name}.", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
-    record = dict(checkpoint=str(args.checkpoint), checkpoint_sha256=file_hash(args.checkpoint),
-                  pool_sha256=file_hash(args.pool), sample_seed=TEST_SEED, test_size=args.test_size)
     args.out.with_suffix(".json").write_text(json.dumps(record, indent=2) + "\n")
+
+
+def route_metrics(problem, pool, stops, sample, tour, visits, objective):
+    order = tour[0].cpu().numpy()
+    times = torch.as_tensor(visits).flatten().cpu().numpy()
+    customers = order != 0
+    if (order[0] != 0 or not np.array_equal(np.sort(order[customers]), np.arange(1, CUSTOMERS + 1))
+            or len(times) != len(order) + 1 or not np.isfinite(times).all()):
+        raise ValueError("Route failed customer or visit-time verification")
+    legs = sample["distance_matrix"].numpy()[order, np.r_[order[1:], 0]]
+    drive = legs.sum(dtype=float)
+    starts = times[:-1][customers]
+    nodes = order[customers]
+    releases = sample["arrival_times"].numpy()[nodes]
+    if (starts - legs[:-1][customers[1:]] + .002 < releases).any():
+        raise ValueError("Route departed for an unrevealed request")
+
+    lateness = np.zeros_like(starts)
+    if problem in WITH_WINDOWS:
+        if (starts + .002 < sample["window_starts"].numpy()[nodes]).any():
+            raise ValueError("Route served a customer before its window opened")
+        lateness = np.maximum(starts - sample["window_ends"].numpy()[nodes], 0)
+    if not np.isclose(drive + lateness.sum(dtype=float), objective, atol=.002, rtol=1e-6):
+        raise ValueError("Route failed objective verification")
+
+    restocks = np.count_nonzero(order[1:] == 0)
+    if problem in CAPACITATED:
+        demands = sample["demand"].numpy()[order]
+        capacity = sample["vehicle_capacity"].item()
+        loads = np.split(demands, np.flatnonzero(~customers)[1:])
+        if any(load.sum(dtype=float) > capacity + 1e-5 for load in loads):
+            raise ValueError("Route exceeded capacity between depot visits")
+    sources = stops[order]
+    road_km = pool["road_distance_m"][sources, np.r_[sources[1:], 0]].sum(dtype=float) / 1000
+    zones = pool["districts"][sources]
+    crossings = (zones[1:] != zones[:-1]) & customers[1:] & customers[:-1]
+    scores = dict(driving_minutes=objective if problem == "pdtrp" else drive, road_km=road_km,
+                  return_minutes=float(times[-1]), request_delay=float(np.mean(starts - releases)),
+                  district_crossings=int(np.count_nonzero(crossings)))
+    if problem != "pdtrp":
+        scores.update(objective=objective, lateness_minutes=lateness.sum(dtype=float),
+                      late_customer_share=np.mean(lateness > .002), depot_reloads=restocks,
+                      waiting_minutes=max(0., float(times[-1]) - drive - 3 * CUSTOMERS))
+    return scores
 
 
 def main():
@@ -229,6 +327,7 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     commands = parser.add_subparsers(dest="command", required=True)
     trainer = commands.add_parser("train")
+    trainer.add_argument("--problem", choices=VARIANTS, default="pdtrp")
     trainer.add_argument("--arm", choices=TRAIN_ARMS, required=True)
     trainer.add_argument("--seed", type=int, default=0)
     trainer.add_argument("--epochs", type=int, default=40)
@@ -245,12 +344,19 @@ def main():
     evaluator.add_argument("--test-size", type=int, default=192)
     evaluator.add_argument("--out", type=Path, required=True)
     evaluator.add_argument("--with-nearest", action="store_true")
+    pilot = commands.add_parser("heuristics", help="Score online heuristic baselines without a checkpoint")
+    pilot.add_argument("--problem", choices=VARIANTS, required=True)
+    pilot.add_argument("--test-size", type=int, default=192)
+    pilot.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if (args.command == "train" and args.epochs < 1) or (args.command == "evaluate" and args.test_size < 1):
+    if (args.command == "train" and args.epochs < 1) or (args.command != "train" and args.test_size < 1):
         parser.error("The number of epochs or test routes must be positive")
     with np.load(args.pool) as arrays:
         pool = dict(arrays)
-    {"train": train, "evaluate": evaluate}[args.command](args, pool)
+    if args.command == "train":
+        train(args, pool)
+    else:
+        evaluate(args, pool)
 
 
 if __name__ == "__main__":

@@ -152,8 +152,8 @@ class DynamicAttentionModel(nn.Module):
         self.use_action_lookahead = use_action_lookahead or self.use_capacity_aware_lookahead
         if self.use_time_window_slack and not (self.is_pdtrptw or self.is_pdctrptw):
             raise ValueError('Time-window slack requires PDTRPTW or PDCTRPTW')
-        if self.use_action_lookahead and not (self.is_pdtrp or self.is_pdtrptw or self.is_pdctrptw):
-            raise ValueError('Action lookahead requires PDTRP, PDTRPTW or PDCTRPTW')
+        if self.use_action_lookahead and not (self.is_pdtrp or self.is_pdctrp or self.is_pdtrptw or self.is_pdctrptw):
+            raise ValueError('Action lookahead requires a supported routing problem')
         if self.use_capacity_aware_lookahead and not self.is_pdctrptw:
             raise ValueError('Capacity-aware lookahead requires PDCTRPTW')
         self.recursively_remove_visited_nodes = recursively_remove_visited_nodes
@@ -241,7 +241,7 @@ class DynamicAttentionModel(nn.Module):
         if self.use_action_lookahead:
             # A warm start keeps the original logits and sampling RNG.
             with torch.random.fork_rng(devices=[]):
-                feature_count = 2 if self.is_pdtrp else 5
+                feature_count = 5 if self.is_pdtrptw or self.is_pdctrptw else 2
                 self.lookahead_bias = nn.Sequential(nn.Linear(feature_count, 32), nn.Tanh(), nn.Linear(32, 1, bias=False))
             nn.init.zeros_(self.lookahead_bias[-1].weight)
 
@@ -863,7 +863,7 @@ class DynamicAttentionModel(nn.Module):
         return log_p
 
     def _get_action_lookahead(self, state, mask, candidate_indices=None):
-        if self.is_pdtrp:
+        if self.is_pdtrp or self.is_pdctrp:
             rows = state.ids[:, 0]
             horizon = state.time_horizon.reshape(-1, 1).expand(state.coords.size(0), 1)[rows]
             from_vehicle = travel_time(state, state.distance_matrix[rows, state.prev_a[:, 0]])

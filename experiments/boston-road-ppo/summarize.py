@@ -7,7 +7,11 @@ from pathlib import Path
 
 import numpy as np
 
-from experiment import TEST_ARMS, TRAIN_ARMS
+from experiment import TEST_ARMS, TRAIN_ARMS, WITH_WINDOWS
+
+
+BASE_FIELDS = ("driving_minutes", "road_km", "request_delay", "return_minutes", "district_crossings")
+VARIANT_FIELDS = ("objective", "lateness_minutes", "late_customer_share", "depot_reloads", "waiting_minutes")
 
 
 def read_evaluations(root, seeds):
@@ -16,9 +20,10 @@ def read_evaluations(root, seeds):
     manifest_key = None
     for path in sorted(root.glob("*/test.csv")):
         manifest = json.loads(path.with_suffix(".json").read_text())
-        key = (manifest["pool_sha256"], manifest["sample_seed"], manifest["test_size"])
+        key = (manifest["pool_sha256"], manifest["sample_seed"], manifest["test_size"],
+               manifest.get("problem", "pdtrp"))
         if manifest_key is not None and key != manifest_key:
-            raise ValueError("Evaluation files use different pools, sample seeds or test sizes")
+            raise ValueError("Evaluation files use different problems, pools, sample seeds or test sizes")
         manifest_key = key
         with path.open() as stream:
             for row in csv.DictReader(stream):
@@ -34,13 +39,17 @@ def read_evaluations(root, seeds):
                     raise ValueError(f"Duplicate evaluation in {path} at {test_arm}/{sample}")
                 series[sample] = row
     expected = {(method, seed, arm) for method in TRAIN_ARMS for seed in seeds for arm in TEST_ARMS}
-    expected.update(("nearest_neighbour", None, arm) for arm in TEST_ARMS)
-    if manifest_key is None or set(results) != expected:
-        raise ValueError("Expected both training arms for every seed and one nearest-neighbour baseline")
+    if manifest_key is None:
+        raise ValueError(f"No evaluation files under {root}")
+    problem = manifest_key[3]
+    baselines = ("nearest_neighbour", "window_lookahead") if problem in WITH_WINDOWS else ("nearest_neighbour",)
+    expected.update((method, None, arm) for method in baselines for arm in TEST_ARMS)
+    if set(results) != expected:
+        raise ValueError(f"Expected both training arms for every seed and one set of {', '.join(baselines)} results")
     samples = set(range(manifest_key[2]))
     if any(set(series) != samples for series in results.values()):
         raise ValueError("One or more methods lack matched sample IDs")
-    return results
+    return results, problem, baselines
 
 
 def save_rows(path, rows):
@@ -50,19 +59,24 @@ def save_rows(path, rows):
         writer.writerows(rows)
 
 
-def metrics(series):
+def metrics(series, fields):
     return {field: np.asarray([float(series[i][field]) for i in sorted(series)])
-            for field in ("driving_minutes", "road_km", "request_delay", "return_minutes", "district_crossings")}
+            for field in fields}
 
 
 def summarize(root, seeds):
-    runs = read_evaluations(root, seeds)
+    runs, problem, baselines = read_evaluations(root, seeds)
+    fields = BASE_FIELDS if problem == "pdtrp" else BASE_FIELDS + VARIANT_FIELDS
+    objective = "driving_minutes" if problem == "pdtrp" else "objective"
     summary = []
     for (method, seed, arm), series in sorted(runs.items()):
-        values = metrics(series)
+        values = metrics(series, fields)
         means = {field: float(np.mean(v)) for field, v in values.items()}
-        summary.append(dict(method=method, seed=seed, test_arm=arm, n=len(series), **means,
-                            p95_driving_minutes=np.quantile(values["driving_minutes"], .95)))
+        tails = {"p95_driving_minutes": np.quantile(values["driving_minutes"], .95)}
+        if problem != "pdtrp":
+            tails.update(p95_objective=np.quantile(values["objective"], .95),
+                         p95_lateness_minutes=np.quantile(values["lateness_minutes"], .95))
+        summary.append(dict(method=method, seed=seed, test_arm=arm, n=len(series), **means, **tails))
 
     arm_gaps = {}
     paired = []
@@ -70,24 +84,27 @@ def summarize(root, seeds):
     def add_effect(label, values):
         draws = np.random.default_rng(819574).choice(values, (5000, len(values)), replace=True)
         low, high = np.quantile(draws.mean(axis=1), [.025, .975])
-        paired.append(dict(effect=label, driving_minutes=float(np.mean(values)), low95=low, high95=high))
+        paired.append(dict(effect=label, **{objective: float(np.mean(values))}, low95=low, high95=high))
 
     for arm in TEST_ARMS:
+        groups = [(method, seeds) for method in TRAIN_ARMS] + [(method, (None,)) for method in baselines]
         cost = {method: np.stack([
-            metrics(runs[method, seed, arm])["driving_minutes"] for seed in group
-        ]) for method, group in (("profiled", seeds), ("shuffled", seeds), ("nearest_neighbour", (None,)))}
+            metrics(runs[method, seed, arm], (objective,))[objective] for seed in group
+        ]) for method, group in groups}
         seed_gaps = cost["shuffled"] - cost["profiled"]
         arm_gaps[arm] = seed_gaps.mean(axis=0)
         add_effect(f"profiled-training savings vs shuffled-training on {arm}", arm_gaps[arm])
-        for method in TRAIN_ARMS:
-            add_effect(f"{method}-training savings vs nearest neighbour on {arm}",
-                       (cost["nearest_neighbour"] - cost[method]).mean(axis=0))
+        for baseline in baselines:
+            for method in TRAIN_ARMS:
+                label = baseline.replace("_", " ")
+                add_effect(f"{method}-training savings vs {label} on {arm}",
+                           (cost[baseline] - cost[method]).mean(axis=0))
     add_effect("additional savings on profiled test calls relative to shuffled calls",
                arm_gaps["profiled"] - arm_gaps["shuffled"])
     save_rows(root / "test-summary.csv", summary)
     save_rows(root / "paired-effects.csv", paired)
     for row in paired:
-        print(f"{row['effect']}: {row['driving_minutes']:+.2f} min "
+        print(f"{row['effect']}: {row[objective]:+.2f} min "
               f"[{row['low95']:+.2f}, {row['high95']:+.2f}]")
 
 

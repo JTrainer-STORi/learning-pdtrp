@@ -15,19 +15,68 @@ from utils import torch_load_cpu
 EXPERIMENT = Path(__file__).resolve().parents[1] / "experiments/boston-road-ppo/experiment.py"
 
 
-def test_boston_resume_matches_uninterrupted_training(tmp_path):
+@pytest.fixture
+def experiment():
     spec = importlib.util.spec_from_file_location("boston_ppo_experiment", EXPERIMENT)
     experiment = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(experiment)
+    return experiment
 
+
+@pytest.fixture
+def pool():
     rng = np.random.default_rng(52)
     n_groups = 12
     districts = np.r_[-1, np.repeat(np.arange(n_groups), 42)]
     splits = np.r_[-1, np.tile(np.repeat(np.arange(3), 14), n_groups)]
     coords = rng.uniform(size=(len(districts), 2)).astype(np.float32)
     travel = 30 * np.linalg.norm(coords[:, None] - coords[None, :], axis=-1)
-    pool = dict(splits=splits, districts=districts, labels=np.arange(n_groups),
-                coords=coords, travel_minutes=travel)
+    return dict(splits=splits, districts=districts, labels=np.arange(n_groups),
+                coords=coords, travel_minutes=travel, road_distance_m=travel * 400)
+
+
+def test_boston_variant_pairs_match_geometry_load_and_citywide_schedule(experiment, pool):
+    cases = [experiment.BostonDays(pool, 2, arm, 7, 1, "pdctrptw")[0] for arm in experiment.TEST_ARMS]
+    profiled, shuffled, _ = cases
+    assert not torch.equal(profiled["arrival_times"], shuffled["arrival_times"])
+    for case in cases:
+        for key in ("all_nodes", "distance_matrix", "demand", "service_times"):
+            torch.testing.assert_close(case[key], profiled[key], rtol=0, atol=0)
+        torch.testing.assert_close(case["arrival_times"].sort().values,
+                                   profiled["arrival_times"].sort().values, rtol=0, atol=0)
+        advance = profiled["arrival_times"] == 0
+        assert torch.equal(case["arrival_times"] == 0, advance)
+        for key in ("window_starts", "window_ends"):
+            torch.testing.assert_close(case[key][advance], profiled[key][advance], rtol=0, atol=0)
+        dynamic = ~advance
+        torch.testing.assert_close(case["window_starts"][dynamic],
+                                   (case["arrival_times"] + case["distance_matrix"][0])[dynamic], atol=.001, rtol=0)
+        widths = (case["window_ends"] - case["window_starts"])[1:]
+        assert torch.all(widths >= experiment.WINDOW_WIDTHS[0] - .001)
+        assert torch.all(widths <= experiment.WINDOW_WIDTHS[1] + .001)
+        assert case["window_ends"].max().item() <= experiment.WINDOW_CLOSE
+        assert 2 * case["vehicle_capacity"].item() < case["demand"].sum().item() < 3
+
+
+@pytest.mark.parametrize("problem_name", ["pdctrp", "pdtrptw", "pdctrptw"])
+def test_boston_variant_route_verification(experiment, pool, problem_name):
+    data = experiment.BostonDays(pool, 2, "profiled", 7, 1, problem_name)
+    stops, calls = data.draw(0)
+    sample = data.sample(0, stops, calls)
+    problem = experiment.load_problem(problem_name)
+    inputs = experiment.dataset_to_input(sample, problem_name, torch.device("cpu"))
+    heuristic = experiment.window_lookahead if problem_name.endswith("tw") else experiment.nearest_neighbour
+    tour, times = heuristic(problem, inputs)
+    objective = experiment.route_cost(problem, problem_name, inputs, tour, times).item()
+    result = experiment.route_metrics(problem_name, pool, stops, sample, tour, times, objective)
+    assert result["objective"] == pytest.approx(result["driving_minutes"] + result["lateness_minutes"])
+    if "demand" in sample:
+        assert result["depot_reloads"] >= 2
+    else:
+        assert result["depot_reloads"] == 0
+
+
+def test_boston_resume_matches_uninterrupted_training(tmp_path, experiment, pool):
     pool_file = tmp_path / "pool.npz"
     np.savez(pool_file, **pool)
 

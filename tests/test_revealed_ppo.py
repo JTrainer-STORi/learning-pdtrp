@@ -107,12 +107,15 @@ def test_pdctrp_scaled_time_features_work_in_revealed_ppo_and_online_inference()
         torch.testing.assert_close(online, cost[:1])
 
 
-def test_pdtrp_directed_travel_features_work_in_replay_and_online_dispatch():
-    data = inputs(PDTRP, full=True)
+@pytest.mark.parametrize("problem", [PDTRP, PDCTRP])
+def test_directed_travel_features_work_in_replay_and_online_dispatch(problem):
+    data = inputs(problem, full=True)
+    if problem is PDCTRP:
+        data.update(demand=torch.tensor([[0., .65, .45, .5, .5]]), vehicle_capacity=torch.ones(1, 1))
     data["distance_matrix"][0, 0, 1] = 3
     data["distance_matrix"][0, 1, 0] = 7
     data["speed"].fill_(2.)
-    model = DynamicAttentionModel(PDTRP, 16, TransformerEncoder, 1, n_heads=2,
+    model = DynamicAttentionModel(problem, 16, TransformerEncoder, 1, n_heads=2,
                                   neighbors=-1, knn_strat="fixed", use_action_lookahead=True)
     model.set_decode_type("greedy")
     model.eval()

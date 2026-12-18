@@ -159,7 +159,7 @@ def get_options(args=None):
     parser.add_argument('--use-time-window-slack', '--use_time_window_slack', action='store_true', default=None,
                         help='Add signed deadline slack to TW decoder keys/values at each decision (default: off; inherited on resume)')
     parser.add_argument('--use-action-lookahead', action='store_true', default=None,
-                        help='Score candidate travel times in PDTRP or one-leg lateness and waiting in time-window problems')
+                        help='Score candidate travel times, with lateness and waiting in time-window problems')
     parser.add_argument('--use-capacity-aware-lookahead', action='store_true', default=None,
                         help='Enable action lookahead with depot detours for capacity reloads (PDCTRPTW)')
     parser.add_argument('--use_arrival_lstm', action='store_true',
@@ -357,8 +357,8 @@ def get_options(args=None):
         if opts.problem != 'pdctrptw':
             parser.error('--use-capacity-aware-lookahead requires --problem pdctrptw')
         opts.use_action_lookahead = True
-    if opts.use_action_lookahead and opts.problem not in ('pdtrp', 'pdtrptw', 'pdctrptw'):
-        parser.error('--use-action-lookahead requires --problem pdtrp, pdtrptw or pdctrptw')
+    if opts.use_action_lookahead and opts.problem not in ('pdtrp', 'pdctrp', 'pdtrptw', 'pdctrptw'):
+        parser.error('--use-action-lookahead requires a supported routing problem')
     if opts.resume and opts.use_action_lookahead != saved.get('use_action_lookahead', False):
         parser.error('Use --load_path to enable action lookahead when starting from an older checkpoint')
     if opts.time_horizon is None and opts.time_horizon_per_customer is None:

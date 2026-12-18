@@ -47,18 +47,22 @@ def cost(problem, problem_name, model_input, tour, visit_times):
 
 def nearest_neighbour(problem, model_input):
     """Visit the nearest feasible customer, reloading only when necessary."""
+    return greedy_customer_route(
+        problem, model_input, lambda state: model_input["distance_matrix"][0, state.prev_a.item()],
+    )
+
+
+def greedy_customer_route(problem, model_input, customer_scores):
+    """Take the lowest-scoring feasible customer, using the depot as a fallback."""
     state = problem.make_state(model_input)
     tour = [0]
     while not state.all_finished():
         feasible = ~state.get_mask()[0, 0]
         feasible_customers = feasible.clone()
         feasible_customers[0] = False
-        distances = model_input["distance_matrix"][
-            0, state.prev_a.item()
-        ].clone()
         if feasible_customers.any():
-            distances[~feasible_customers] = float("inf")
-            selected = torch.argmin(distances).view(1)
+            scores = customer_scores(state).masked_fill(~feasible_customers, float("inf"))
+            selected = torch.argmin(scores).view(1)
         elif feasible[0]:
             selected = torch.zeros(1, dtype=torch.long)
         else:
