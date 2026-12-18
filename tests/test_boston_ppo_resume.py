@@ -76,6 +76,69 @@ def test_boston_variant_route_verification(experiment, pool, problem_name):
         assert result["depot_reloads"] == 0
 
 
+@pytest.mark.parametrize("problem_name", ["pdtrp", "pdctrptw"])
+def test_boston_msa_pairs_use_only_revealed_data_and_directed_road_arcs(monkeypatch, experiment, pool, problem_name):
+    from evaluate_ppo_msa import scenario_state
+
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    from road_scenarios import BostonRoadScenarios
+
+    pool["travel_minutes"] += np.triu(np.ones_like(pool["travel_minutes"]), k=1)
+    data = experiment.BostonDays(pool, 2, "profiled", 7, 1, problem_name)
+    order, calls = data.draw(0)
+    problem = experiment.load_problem(problem_name)
+    actual = experiment.dataset_to_input(data.sample(0, order, calls), problem_name, torch.device("cpu"))
+    live = problem.make_state(actual)
+    known = torch.where(~live.not_arrived_[0, 0])[0]
+    hidden = live.not_arrived_[0, 0].numpy()
+
+    def make(arm, actual=actual, order=order):
+        factory = BostonRoadScenarios(pool, order, problem_name, arm, 222, for_ortools=False)
+        return factory(actual, live, 3)
+
+    profiled, shuffled = make("profiled"), make("shuffled")
+    altered_actual = {field: value.clone() for field, value in actual.items()}
+    for field in ("arrival_times", "demand", "window_starts", "window_ends"):
+        if field in altered_actual:
+            altered_actual[field][0, hidden] += 500
+    altered_order = order.copy()
+    altered_order[hidden] = np.roll(altered_order[hidden], 1)
+    for left, right, hidden_changed in zip(profiled, shuffled, make("profiled", altered_actual, altered_order), strict=True):
+        np.testing.assert_array_equal(left["road_matrix"], right["road_matrix"])
+        np.testing.assert_array_equal(left["road_matrix"], hidden_changed["road_matrix"])
+        np.testing.assert_array_equal(np.sort(left["arrival_times"]), np.sort(right["arrival_times"]))
+        np.testing.assert_array_equal(left["arrival_times"], hidden_changed["arrival_times"])
+        future = [i for i, index in enumerate(left["mapping"]) if i > 0 and index is None]
+        assert len(future) == 51 - len(known)
+        assert (left["arrival_times"][future] > 0).all()
+        assert (left["service"][future] == 3.).all()
+        if "demand" in left:
+            np.testing.assert_array_equal(left["demand"], hidden_changed["demand"])
+            np.testing.assert_array_equal(left["windows"], hidden_changed["windows"])
+    assert any(not np.array_equal(a["arrival_times"], b["arrival_times"])
+               for a, b in zip(profiled, shuffled, strict=True))
+
+    candidate = int(torch.where(~live.get_mask()[0, 0])[0][0])
+    batch, _, _, padding = scenario_state(problem, actual, live, profiled, [candidate], torch.device("cpu"))
+    assert not padding.any()
+    for i, scenario in enumerate(profiled):
+        np.testing.assert_array_equal(batch["distance_matrix"][i].numpy(), scenario["road_matrix"])
+
+
+def test_boston_ortools_replan_ends_at_the_real_depot():
+    from evaluate_msa_ortools import solve_scenario
+    from utils.ortools_baselines import scenario_from_nodes
+
+    actual = dict(distance_matrix=torch.tensor([[[0., 8., 9.], [4., 0., 2.], [6., 7., 0.]]]),
+                  service_times=torch.tensor([[0., 3., 3.]]), arrival_times=torch.zeros(1, 3),
+                  speed=torch.ones(1))
+    scenario = scenario_from_nodes("pdtrp", actual, 1, [2], 0., 0, finish_at_depot=True)
+    assert scenario["end_node"] == 2 and scenario["mapping"] == [None, 2, None]
+    solution = solve_scenario(scenario, "pdtrp", 20, return_details=True)
+    assert solution["route"] == [1]
+    assert solution["solver_objective"] == 8.
+
+
 def test_boston_resume_matches_uninterrupted_training(tmp_path, experiment, pool):
     pool_file = tmp_path / "pool.npz"
     np.savez(pool_file, **pool)

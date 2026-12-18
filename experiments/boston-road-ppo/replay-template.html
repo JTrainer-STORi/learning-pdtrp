@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boston PDTRP route replay</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; --ink: #e9f2f3; --muted: #a7bbc2; --surface: #152630; --border: #304450; --mint: #6de6c8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0b1922; color: var(--ink); }
+  main { max-width: 1320px; padding: 28px clamp(14px, 3vw, 42px) 24px; margin: auto; }
+  header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+  h1 { margin: 0; font-size: clamp(1.75rem, 4vw, 2.9rem); letter-spacing: -.055em; line-height: 1.1; }
+  header p { margin: 8px 0 0; color: var(--muted); }
+  a { color: var(--mint); }
+  label { display: grid; gap: 4px; }
+  .choices { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+  .choices label, .method-label { font-size: .8rem; color: var(--muted); }
+  select, button { min-height: 38px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: #1e3441; color: var(--ink); font: inherit; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+  .timeline { padding: 13px 16px; margin-bottom: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+  .transport { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  #play { min-width: 84px; background: var(--mint); border-color: var(--mint); color: #13302e; font-weight: 700; }
+  #clock { margin-left: auto; font: 700 1.4rem ui-monospace, monospace; white-space: nowrap; }
+  #time { width: 100%; accent-color: var(--mint); margin: 9px 0 0; min-height: 22px; }
+  #calls { margin-top: 2px; display: block; width: 100%; height: 21px; }
+  .release-line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; color: var(--muted); font-size: .8rem; }
+  .maps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .panel { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow: hidden; }
+  .panel-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; padding: 11px 14px; }
+  .panel select { max-width: 100%; font-size: .95rem; font-weight: 650; }
+  .outcome { font-size: .83rem; color: var(--muted); }
+  .outcome b { color: var(--ink); font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+  .map { display: block; width: 100%; aspect-ratio: 8 / 5; background: #f4f6ed; }
+  .status { display: grid; gap: 2px; min-height: 72px; padding: 10px 14px; }
+  .vehicle-state { font-weight: 640; }
+  .queue { font-size: .85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .legend, .districts { display: flex; flex-wrap: wrap; gap: 5px 17px; margin-top: 10px; font-size: .83rem; color: var(--muted); }
+  .legend i, .districts i { display: inline-block; width: 10px; height: 10px; vertical-align: baseline; margin-right: 5px; border-radius: 50%; }
+  .legend .truck { background: var(--mint); border: 2px solid #0d6e67; }
+  .legend .depot { border-radius: 2px; background: #dce6f1; }
+  .legend .service { background: #ffe28a; }
+  .legend .done { background: #8a9a9e; }
+  .legend .line { height: 3px; width: 15px; vertical-align: .2em; background: var(--mint); }
+  .district-overview { margin-top: 28px; scroll-margin-top: 14px; }
+  .district-overview h2 { margin: 0; font-size: 1.5rem; letter-spacing: -.025em; }
+  .district-overview p { margin: 4px 0 12px; color: var(--muted); }
+  .district-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); gap: 14px; align-items: start; }
+  #district-overview-map { display: block; width: 100%; aspect-ratio: 8 / 7; background: #f4f6ee; border-radius: 10px; }
+  .district-list { min-width: 0; padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+  .district-columns, .district-row { display: grid; width: 100%; grid-template-columns: 1fr 1fr auto; gap: 8px; text-align: left; }
+  .district-columns { padding: 0 9px 7px; font-size: .8rem; color: var(--muted); }
+  .district-row { min-height: 34px; align-items: center; margin: 2px 0; padding: 4px 8px; background: transparent; border-color: transparent; }
+  .district-row:hover, .district-row[aria-pressed="true"] { background: #233b46; border-color: var(--border); }
+  .district-row strong { font-weight: 650; }
+  .district-row i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 50%; }
+  .district-row .profile { color: var(--muted); }
+  .district-row .stops { min-width: 6ch; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .district-row .stops.active { color: var(--mint); font-weight: 700; }
+  footer { color: var(--muted); font-size: .82rem; margin-top: 16px; }
+  @media (max-width: 730px) { .maps, .district-layout { grid-template-columns: 1fr; } }
+</style>
+<main>
+  <header>
+    <div>
+      <h1>Boston PDTRP route replay</h1>
+      <p>200-epoch PPO checkpoints · 50 stops per day · simulated calls · <a href="#district-map">District map ↓</a></p>
+    </div>
+    <div class="choices">
+      <label>Held-out day <select id="day"></select></label>
+      <label>Call timing <select id="timing">
+        <option value="profiled">District profiles</option>
+        <option value="shuffled">Shuffled calls</option>
+        <option value="shifted">Shifted peaks</option>
+      </select></label>
+    </div>
+  </header>
+  <section class="timeline" aria-label="Replay controls">
+    <div class="transport">
+      <button type="button" id="play">Play</button>
+      <button type="button" id="previous">‹ Event</button>
+      <button type="button" id="next">Event ›</button>
+      <select id="speed" aria-label="Playback speed">
+        <option value="4">4 min/s</option><option value="12" selected>12 min/s</option><option value="36">36 min/s</option>
+      </select>
+      <output id="clock" for="time" aria-label="Elapsed time">00:00</output>
+    </div>
+    <input id="time" type="range" min="0" step="any" value="0" aria-label="Elapsed time">
+    <canvas id="calls" width="1400" height="30" role="img" aria-label="Dynamic calls, coloured by district"></canvas>
+    <div class="release-line"><span id="revealed"></span><span id="last-call"></span></div>
+  </section>
+  <section class="maps" aria-label="Two routes on the same day" id="maps"></section>
+  <template id="panel">
+    <article class="panel">
+      <div class="panel-header">
+        <label class="method-label">Route <select class="method">
+          <option value="profiled">PPO · profiled training</option>
+          <option value="shuffled">PPO · shuffled training</option>
+          <option value="nearest_neighbour">Nearest neighbour</option>
+        </select></label>
+        <div class="outcome"></div>
+      </div>
+      <canvas class="map" width="800" height="500" role="img"></canvas>
+      <div class="status"><div class="vehicle-state"></div><div class="queue"></div></div>
+    </article>
+  </template>
+  <div class="legend">
+    <span><i class="truck"></i>Vehicle</span><span><i class="depot"></i>Depot</span>
+    <span><i class="service"></i>In service</span><span><i class="done"></i>Served</span>
+    <span><i class="line"></i>Driven path</span><span>Waiting stops and call ticks use district colours.</span>
+  </div>
+  <div class="districts" id="districts" aria-label="District colours"></div>
+  <section class="district-overview" id="district-map" aria-labelledby="district-title">
+    <h2 id="district-title">All 12 Boston-area districts</h2>
+    <p>Dots mark the address pools used to sample stops. District labels are benchmark zone codes. Select a district to highlight its pool.</p>
+    <div class="district-layout">
+      <canvas id="district-overview-map" width="800" height="700" role="img" aria-label="Map of all 12 Boston-area address pools and the depot"></canvas>
+      <div class="district-list">
+        <div class="district-columns"><span>District</span><span>Base profile</span><span>Day stops</span></div>
+        <div id="district-options" aria-label="Highlight a district on the overview map"></div>
+      </div>
+    </div>
+  </section>
+  <footer>Elapsed time starts at dispatch. Each service takes 3 min. The vehicle position between stops is interpolated along the OSRM street path. PPO uses seed 0 for both training conditions. <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a></footer>
+</main>
+<script type="application/json" id="replay-data">__REPLAY_DATA__</script>
+<script>
+  const data = JSON.parse(document.querySelector('#replay-data').textContent);
+  const daySelect = document.querySelector('#day');
+  const timing = document.querySelector('#timing');
+  const slider = document.querySelector('#time');
+  const speed = document.querySelector('#speed');
+  const play = document.querySelector('#play');
+  const previous = document.querySelector('#previous');
+  const next = document.querySelector('#next');
+  const callTicks = document.querySelector('#calls');
+  const overview = document.querySelector('#district-overview-map');
+  const colours = ['#247dac', '#a255ab', '#b45839', '#34804a', '#a37b12', '#5264b2', '#be4d69', '#328e8e', '#8c6045', '#7a7223', '#914779', '#466963'];
+  const routeColours = {profiled: '#008774', shuffled: '#485ba6', nearest_neighbour: '#985233'};
+  const names = {profiled: 'PPO with profiled training', shuffled: 'PPO with shuffled training', nearest_neighbour: 'Nearest neighbour'};
+  const basemap = document.createElement('canvas');
+  [basemap.width, basemap.height] = [800, 500];
+  const panels = ['profiled', 'shuffled'].map(start => {
+    const panel = document.querySelector('#panel').content.firstElementChild.cloneNode(true);
+    document.querySelector('#maps').append(panel);
+    const ui = Object.fromEntries(['method', 'map', 'outcome', 'vehicle-state', 'queue'].map(name => [name, panel.querySelector('.' + name)]));
+    ui.method.value = start;
+    ui.method.addEventListener('change', render);
+    return ui;
+  });
+  data.days.forEach((day, i) => daySelect.add(new Option(`Day ${i + 1} · test #${day.sample}`, i)));
+  const lengths = data.paths.map(path => {
+    const sums = [0];
+    path.slice(1).forEach(([x, y], i) => sums.push(sums[i] + Math.hypot(x - path[i][0], y - path[i][1])));
+    return sums;
+  });
+
+  let minute = 0, end, day, condition, events, screen, animation = null, selectedDistrict = null;
+  const clock = t => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+  const districtRows = data.districts.map((district, i) => {
+    const node = document.createElement('button');
+    node.type = 'button';
+    node.className = 'district-row';
+    node.title = `${district.locations.length} addresses in the benchmark pool`;
+    const name = document.createElement('strong');
+    const swatch = document.createElement('i');
+    swatch.style.background = colours[i];
+    name.append(swatch, district.label);
+    const profile = document.createElement('span');
+    profile.className = 'profile';
+    profile.textContent = district.profile;
+    const stops = document.createElement('span');
+    stops.className = 'stops';
+    node.append(name, profile, stops);
+    node.addEventListener('click', () => {
+      selectedDistrict = selectedDistrict === i ? null : i;
+      updateDistrictOverview();
+    });
+    document.querySelector('#district-options').append(node);
+    return {node, stops};
+  });
+
+  function changeDay() {
+    stop();
+    day = data.days[Number(daySelect.value)];
+    condition = day.conditions[timing.value];
+    end = Math.max(...Object.values(condition.routes).map(route => route.returned));
+    events = [...new Set([0, end, ...condition.calls, ...Object.values(condition.routes).flatMap(route => route.legs.flatMap(leg => leg.slice(1, 4)))])].sort((a, b) => a - b);
+    minute = 0;
+    slider.max = end;
+    screen = drawBasemap(basemap.getContext('2d'), basemap.width, basemap.height, day.bounds);
+    const districts = document.querySelector('#districts');
+    districts.replaceChildren();
+    [...new Set(day.districts)].filter(i => i >= 0).sort((a, b) => a - b).forEach(i => {
+      const element = document.createElement('span');
+      const swatch = document.createElement('i');
+      swatch.style.background = colours[i];
+      element.append(swatch, data.labels[i]);
+      districts.append(element);
+    });
+    updateDistrictOverview();
+    render();
+  }
+
+  function drawBasemap(ctx, width, height, bounds) {
+    const [xmin, ymin, xmax, ymax] = bounds;
+    const scale = Math.min((width - 34) / (xmax - xmin), (height - 34) / (ymax - ymin));
+    const position = ([x, y]) => [width / 2 + (x - (xmin + xmax) / 2) * scale,
+                                 height / 2 - (y - (ymin + ymax) / 2) * scale];
+    ctx.fillStyle = '#f4f6ee';
+    ctx.fillRect(0, 0, width, height);
+    for (const water of [1, 0]) {
+      ctx.beginPath();
+      for (const [kind, path] of data.context) if (kind === water) appendPath(ctx, path, position);
+      ctx.strokeStyle = water ? '#b8d7e3' : '#d7d9cc';
+      ctx.lineWidth = water ? 3 : 1.3;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = ctx.fillStyle = '#52645f';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(20, height - 32);
+    ctx.lineTo(20 + 5 * scale, height - 32);
+    ctx.stroke();
+    ctx.font = '14px system-ui';
+    ctx.fillText('5 km', 20, height - 12);
+    ctx.fillText('↑ N', width - 45, 25);
+    return position;
+  }
+
+  function appendPath(ctx, path, position = screen) {
+    ctx.moveTo(...position(path[0]));
+    for (let i = 1; i < path.length; i++) ctx.lineTo(...position(path[i]));
+  }
+
+  function updateDistrictOverview() {
+    const counts = Array(data.districts.length).fill(0);
+    day.districts.slice(1).forEach(id => counts[id]++);
+    districtRows.forEach(({node, stops}, i) => {
+      stops.textContent = counts[i];
+      stops.classList.toggle('active', counts[i] > 0);
+      node.setAttribute('aria-pressed', String(selectedDistrict === i));
+    });
+    drawDistrictOverview();
+  }
+
+  function drawDistrictOverview() {
+    const width = overview.clientWidth, height = overview.clientHeight;
+    if (!width || !height) return;
+    const ratio = Math.min(2, devicePixelRatio);
+    overview.width = Math.round(width * ratio);
+    overview.height = Math.round(height * ratio);
+    const ctx = overview.getContext('2d');
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    const position = drawBasemap(ctx, width, height, data.district_bounds);
+    const labelSize = width < 430 ? 11 : 14;
+
+    for (const [name, point] of data.places) {
+      const [x, y] = position(point);
+      dot(ctx, x, y, 2.5, '#52645f');
+      ctx.font = `${labelSize}px system-ui`;
+      ctx.fillStyle = '#465854';
+      ctx.textAlign = 'center';
+      ctx.fillText(name, x, y + labelSize + 2);
+    }
+    const [depotX, depotY] = position([0, 0]);
+    ctx.fillStyle = '#173547';
+    ctx.fillRect(depotX - 4, depotY - 4, 8, 8);
+    ctx.textAlign = 'left';
+    ctx.font = `700 ${labelSize}px system-ui`;
+    ctx.fillText('Depot', depotX + 8, depotY + 4);
+
+    data.districts.forEach((district, i) => {
+      const coords = district.locations.map(position);
+      const x = coords.reduce((sum, point) => sum + point[0], 0) / coords.length;
+      const y = Math.min(...coords.map(point => point[1])) - 5;
+      const selected = selectedDistrict === i;
+      ctx.globalAlpha = selectedDistrict === null || selected ? 1 : .34;
+      coords.forEach(([stopX, stopY]) => dot(ctx, stopX, stopY, selected ? 2.7 : 1.8, colours[i]));
+      ctx.font = `700 ${labelSize}px system-ui`;
+      const labelWidth = ctx.measureText(district.label).width + 8;
+      ctx.fillStyle = selected ? colours[i] : '#fffff7';
+      ctx.beginPath();
+      ctx.roundRect(x - labelWidth / 2, y - labelSize, labelWidth, labelSize + 3, 3);
+      ctx.fill();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = selected ? '#fff' : '#203339';
+      ctx.fillText(district.label, x, y);
+      ctx.globalAlpha = 1;
+    });
+  }
+
+  function appendPartial(ctx, id, fraction) {
+    const path = data.paths[id], sums = lengths[id];
+    const distance = fraction * sums.at(-1);
+    ctx.moveTo(...screen(path[0]));
+    for (let i = 1; i < path.length; i++) {
+      if (sums[i] <= distance) {
+        ctx.lineTo(...screen(path[i]));
+        continue;
+      }
+      const f = (distance - sums[i - 1]) / (sums[i] - sums[i - 1]);
+      const a = path[i - 1], b = path[i];
+      const position = [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])];
+      ctx.lineTo(...screen(position));
+      return position;
+    }
+    return path.at(-1);
+  }
+
+  function dot(ctx, x, y, size, fill, stroke) {
+    ctx.beginPath();
+    ctx.arc(x, y, size, 0, Math.PI * 2);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1.65; ctx.stroke(); }
+  }
+
+  function draw(panel, known) {
+    const method = panel.method.value;
+    const route = condition.routes[method];
+    const colour = routeColours[method];
+    const ctx = panel.map.getContext('2d');
+    ctx.drawImage(basemap, 0, 0);
+    ctx.lineJoin = ctx.lineCap = 'round';
+    const served = new Set();
+    let location = day.points[0], serving = null, target = null, active = null, state = 'Waiting for a call';
+    ctx.beginPath();
+    for (const leg of route.legs) {
+      const [stop, depart, arrive, finish, pathId] = leg;
+      if (minute < depart) break;
+      if (minute < arrive) { active = leg; target = stop; break; }
+      const path = data.paths[pathId];
+      appendPath(ctx, path);
+      location = path.at(-1);
+      if (minute < finish) { serving = stop; break; }
+      if (stop) served.add(stop);
+    }
+    ctx.strokeStyle = colour;
+    ctx.globalAlpha = .70;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    if (active) {
+      ctx.beginPath();
+      location = appendPartial(ctx, active[4], (minute - active[1]) / (active[2] - active[1]));
+      ctx.strokeStyle = colour;
+      ctx.lineWidth = 4.2;
+      ctx.stroke();
+    }
+
+    const [depotX, depotY] = screen(day.points[0]);
+    ctx.fillStyle = '#173547';
+    ctx.fillRect(depotX - 6, depotY - 6, 12, 12);
+    condition.calls.forEach((call, id) => {
+      if (!id || call > minute) return;
+      const [x, y] = screen(day.points[id]);
+      if (served.has(id)) dot(ctx, x, y, 3.8, '#879a99', '#f4f6ee');
+      else if (id === serving) dot(ctx, x, y, 7, '#ffdb67', '#684f1d');
+      else dot(ctx, x, y, 5.5, colours[day.districts[id]], id === target ? '#172f3b' : '#fff');
+    });
+    const [x, y] = screen(location);
+    if (serving !== null) dot(ctx, x, y, 11, '#ffdb67', '#684f1d');
+    dot(ctx, x, y, 6.5, colour, '#fff');
+    const stopName = id => `stop ${id} · ${data.labels[day.districts[id]]}`;
+    if (active) state = target ? `Driving to ${stopName(target)}` : 'Returning to depot';
+    else if (serving !== null) state = `Servicing ${stopName(serving)}`;
+    else if (minute >= route.returned) state = 'Back at the depot';
+    panel['vehicle-state'].textContent = state;
+    panel.queue.textContent = `${served.size} / 50 served · ${known - served.size - Number(serving !== null)} open`;
+    panel.map.setAttribute('aria-label', `${names[method]}. ${state}. ${panel.queue.textContent}.`);
+    const total = document.createElement('b');
+    total.textContent = `${route.drive.toFixed(1)} min`;
+    panel.outcome.replaceChildren(total, ` driving · depot return ${clock(route.returned)}`);
+  }
+
+  function render() {
+    slider.value = minute;
+    document.querySelector('#clock').textContent = clock(minute);
+    slider.setAttribute('aria-valuetext', `${Math.floor(minute / 60)} hours ${Math.floor(minute % 60)} minutes elapsed`);
+    const arrivals = condition.calls.map((t, i) => [t, i]).filter(([t, i]) => i > 0 && t <= minute);
+    const last = arrivals.filter(([t]) => t > 0).sort((a, b) => b[0] - a[0])[0];
+    document.querySelector('#revealed').textContent = `${arrivals.length} / 50 calls revealed · 14 advance bookings`;
+    document.querySelector('#last-call').textContent = last ? `Latest call · ${data.labels[day.districts[last[1]]]} at ${clock(last[0])}` : 'Dynamic calls arrive over the first 5 hours';
+    const ctx = callTicks.getContext('2d');
+    const width = callTicks.width, height = callTicks.height;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = '#283c46';
+    ctx.fillRect(0, height - 5, 300 / end * width, 5);
+    condition.calls.forEach((t, i) => {
+      if (t === 0) return;
+      ctx.globalAlpha = t <= minute ? 1 : .55;
+      ctx.fillStyle = colours[day.districts[i]];
+      ctx.fillRect(t / end * width, 5, 3.5, height - 11);
+    });
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#eff8f9';
+    ctx.fillRect(minute / end * (width - 3), 0, 3, height);
+    previous.disabled = minute <= 0;
+    next.disabled = minute >= end;
+    panels.forEach(panel => draw(panel, arrivals.length));
+  }
+
+  function stop() {
+    if (animation !== null) cancelAnimationFrame(animation);
+    animation = null;
+    play.textContent = 'Play';
+  }
+
+  play.addEventListener('click', () => {
+    if (animation !== null) { stop(); return; }
+    if (minute >= end) minute = 0;
+    play.textContent = 'Pause';
+    let previousTime = performance.now();
+    function tick(now) {
+      minute = Math.min(end, minute + (now - previousTime) * Number(speed.value) / 1000);
+      previousTime = now;
+      render();
+      if (minute >= end) stop();
+      else animation = requestAnimationFrame(tick);
+    }
+    animation = requestAnimationFrame(tick);
+  });
+
+  slider.addEventListener('input', () => { stop(); minute = Number(slider.value); render(); });
+  previous.addEventListener('click', () => { stop(); minute = events.findLast(t => t < minute - 1e-6) ?? 0; render(); });
+  next.addEventListener('click', () => { stop(); minute = events.find(t => t > minute + 1e-6) ?? end; render(); });
+  daySelect.addEventListener('change', changeDay);
+  timing.addEventListener('change', changeDay);
+  changeDay();
+  new ResizeObserver(drawDistrictOverview).observe(overview);
+</script>
+</html>

@@ -25,7 +25,7 @@ from utils.solver_budgets import (
 
 def scenario_from_nodes(
     problem_name, actual, current_node, node_ids, used_capacity, max_trips,
-    *, service_time_mean=None,
+    *, service_time_mean=None, finish_at_depot=False,
 ):
     """Build a scenario, optionally replacing unserved durations by their mean.
 
@@ -108,6 +108,17 @@ def scenario_from_nodes(
         else:
             windows.append((0.0, 10**6))
 
+    end_node = 0
+    if finish_at_depot and current_node != 0:
+        end_node = len(source_ids)
+        source_ids.append(0)
+        mapping.append(None)
+        service.append(0.)
+        arrivals.append(0.)
+        windows.append((0., 10**6))
+        if problem_name in CAPACITY_PROBLEMS:
+            demand.append(0.)
+
     distance = actual["distance_matrix"][0].numpy()
     return {
         "distance": distance[np.ix_(source_ids, source_ids)],
@@ -115,6 +126,7 @@ def scenario_from_nodes(
         "arrival_times": np.asarray(arrivals),
         "speed": float(actual["speed"].item()),
         "mapping": mapping,
+        "end_node": end_node,
         "windows": windows,
         "demand": np.asarray(demand),
         "capacity": capacity,

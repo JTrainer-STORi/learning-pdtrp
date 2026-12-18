@@ -16,7 +16,7 @@ from utils.ortools_baselines import (
 from utils.service_times import service_time_parameters
 
 
-def online_scenario(problem_name, actual, state, max_trips):
+def online_scenario(problem_name, actual, state, max_trips, *, finish_at_depot=False):
     visited = state.visited_[0, 0]
     arrived = ~state.not_arrived_[0, 0]
     node_ids = torch.nonzero((~visited) & arrived).flatten().tolist()
@@ -30,7 +30,16 @@ def online_scenario(problem_name, actual, state, max_trips):
         float(state.used_cap.item()) if problem_name in CAPACITY_PROBLEMS else 0.0,
         max_trips,
         service_time_mean=mean,
+        finish_at_depot=finish_at_depot,
     )
+    if finish_at_depot:
+        mask = state.get_mask()[0, 0]
+        reload = min(scenario["reload_nodes"], default=None)
+        scenario["first_nodes"] = [
+            index for index, node in enumerate(scenario["mapping"])
+            if node is not None and not mask[node]
+            and (node != 0 or index == reload)
+        ]
     if problem_name in TW_PROBLEMS:
         current_time = float(state.cur_times.item())
         scenario["windows"] = [
@@ -45,7 +54,7 @@ def online_scenario(problem_name, actual, state, max_trips):
     return scenario
 
 
-def evaluate_online(args, problem, actual, *, return_details=False):
+def evaluate_online(args, problem, actual, *, return_details=False, finish_at_depot=False, return_route=False):
     state = problem.make_state(actual)
     tour = [0]
     runtime = 0.0
@@ -62,7 +71,7 @@ def evaluate_online(args, problem, actual, *, return_details=False):
             selected = 0
         else:
             scenario = online_scenario(
-                args.problem, actual, state, args.max_trips
+                args.problem, actual, state, args.max_trips, finish_at_depot=finish_at_depot,
             )
             started = time.perf_counter()
             details = solve_scenario(
@@ -102,6 +111,10 @@ def evaluate_online(args, problem, actual, *, return_details=False):
         "termination_reasons": dict(termination_reasons),
         "improvement_count": improvement_count,
     }
+    if return_route:
+        if visit_times is None:
+            visit_times = state.get_solution(tour_tensor[:, 1:])[1]
+        details["visit_times"] = visit_times.tolist()
     return (*result, details) if return_details else result
 
 

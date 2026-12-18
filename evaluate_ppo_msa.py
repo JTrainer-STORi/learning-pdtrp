@@ -52,6 +52,9 @@ def scenario_state(problem, actual, live, scenarios, candidates, device):
             inputs[field] = value.new_zeros((batch, size, *value.shape[2:]))
             if field != "service_times":
                 inputs[field][:, :known_count] = value[:, known]
+    road_geometry = "road_matrix" in scenarios[0]
+    if road_geometry:
+        inputs["distance_matrix"] = actual["distance_matrix"].new_zeros((batch, size, size))
     for i, (scenario, future) in enumerate(zip(scenarios, future_nodes)):
         # Reload copies in the OR-Tools representation map to one policy depot.
         known_customers = [(known_index[node], scenario["service"][j])
@@ -71,11 +74,16 @@ def scenario_state(problem, actual, live, scenarios, candidates, device):
             windows = torch.as_tensor(np.asarray(scenario["windows"])[future] + live.cur_times.item())
             inputs["window_starts"][i, section] = windows[:, 0]
             inputs["window_ends"][i, section] = windows[:, 1]
+        if road_geometry:
+            count = known_count + len(future)
+            matrix = torch.as_tensor(scenario["road_matrix"])
+            inputs["distance_matrix"][i, :count, :count] = matrix
 
-    inputs["distance_matrix"] = torch.cdist(
-        inputs["all_nodes"], inputs["all_nodes"], compute_mode="donot_use_mm_for_euclid_dist"
-    )
-    inputs["distance_matrix"][:, :known_count, :known_count] = actual["distance_matrix"][0, known[:, None], known]
+    if not road_geometry:
+        inputs["distance_matrix"] = torch.cdist(
+            inputs["all_nodes"], inputs["all_nodes"], compute_mode="donot_use_mm_for_euclid_dist"
+        )
+        inputs["distance_matrix"][:, :known_count, :known_count] = actual["distance_matrix"][0, known[:, None], known]
     inputs["graph"] = torch.zeros(batch, size, size, dtype=torch.bool)
     for field in ("speed", "time_horizon", "latest_end", "vehicle_capacity", "service_times_mean", "gamma", "theta"):
         if field in actual:
@@ -157,7 +165,8 @@ def vote(scores):
     return torch.bincount(scores.argmin(dim=1), minlength=scores.size(1)).argmax()
 
 
-def evaluate_route(model, problem, actual_cpu, device, args, ortec=None, source_ids=None):
+def evaluate_route(model, problem, actual_cpu, device, args, ortec=None, source_ids=None, *,
+                   scenario_factory=None, return_route=False):
     actual = {field: value.to(device) for field, value in actual_cpu.items()}
     live = problem.make_state(actual)
     tokens = model._init_embed(actual)
@@ -200,19 +209,22 @@ def evaluate_route(model, problem, actual_cpu, device, args, ortec=None, source_
                 snapshot["used_cap"] = live.used_cap.cpu()
             cpu_mask = mask.cpu()
             snapshot = SimpleNamespace(**snapshot, get_mask=lambda: cpu_mask)
-            scenarios = [
-                make_scenario(
-                    problem, problem.NAME, actual_cpu, snapshot, actual_cpu["all_nodes"].size(1),
-                    args.dod, args.min_trips, args.max_trips, ortec, source_ids,
-                    include_coordinates=True, **geography,
-                )
-                for _ in range(args.scenarios)
-            ]
+            if scenario_factory is not None:
+                scenarios = scenario_factory(actual_cpu, snapshot, args.scenarios)
+            else:
+                scenarios = [
+                    make_scenario(
+                        problem, problem.NAME, actual_cpu, snapshot, actual_cpu["all_nodes"].size(1),
+                        args.dod, args.min_trips, args.max_trips, ortec, source_ids,
+                        include_coordinates=True, **geography,
+                    )
+                    for _ in range(args.scenarios)
+                ]
             inputs, state, first, padded = scenario_state(problem, actual_cpu, snapshot, scenarios, candidates, device)
-            costs = scenario_costs(model, inputs, state, first, padded).reshape(args.scenarios, -1)
+            costs = scenario_costs(model, inputs, state, first, padded).reshape(len(scenarios), -1)
             selected = candidates[vote(costs).item()]
             action = feasible.new_tensor([selected])
-            scenario_count += args.scenarios
+            scenario_count += len(scenarios)
             branch_count += costs.numel()
             overrides += selected != greedy
         live = live.update(action)
@@ -229,9 +241,12 @@ def evaluate_route(model, problem, actual_cpu, device, args, ortec=None, source_
         objective, _ = problem.get_costs(actual, tour)
         distance = objective.item()
         lateness = 0.0
+    route = {}
+    if return_route:
+        route = dict(tour=executed, visit_times=live.get_solution(tour[:, 1:])[1].tolist())
     return dict(objective=objective.item(), distance=distance, lateness=lateness, decisions=decisions,
                 scenario_count=scenario_count, branch_count=branch_count, overrides=overrides,
-                reloads=executed.count(0) - 1)
+                reloads=executed.count(0) - 1, **route)
 
 
 def parse_args(argv=None):

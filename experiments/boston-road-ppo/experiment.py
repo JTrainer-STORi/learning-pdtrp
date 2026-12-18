@@ -34,6 +34,7 @@ WINDOW_WIDTHS = (120, 240)
 TOTAL_DEMAND = (2.2, 2.8)
 CUSTOMERS = 50
 ADVANCE = 14
+PROFILE_LABELS = ("Early", "Midday", "Late", "Flat")
 PROFILES = np.array([
     [.51, .29, .11, .06, .03],
     [.07, .19, .48, .19, .07],
@@ -134,6 +135,14 @@ class BostonDays(Dataset):
 def file_hash(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def case_fingerprint(stops, calls, sample):
+    fingerprint = hashlib.sha256(stops.tobytes() + calls.tobytes())
+    for field in ("demand", "window_starts", "window_ends"):
+        if field in sample:
+            fingerprint.update(sample[field].numpy().tobytes())
+    return fingerprint.hexdigest()
 
 
 def train(args, pool):
@@ -251,11 +260,7 @@ def evaluate(args, pool):
         for index in range(len(data)):
             stops, calls = data.draw(index)
             sample = data.sample(index, stops, calls)
-            fingerprint = hashlib.sha256(stops.tobytes() + calls.tobytes())
-            for field in ("demand", "window_starts", "window_ends"):
-                if field in sample:
-                    fingerprint.update(sample[field].numpy().tobytes())
-            case = dict(**identity, test_arm=arm, sample=index, fingerprint=fingerprint.hexdigest())
+            case = dict(**identity, test_arm=arm, sample=index, fingerprint=case_fingerprint(stops, calls, sample))
             if model is not None:
                 inputs = dataset_to_input(sample, problem_name, torch.device(args.device))
                 cost, _, _, tour, times = model(inputs, mode="recursive", return_pi=True, return_times=True)

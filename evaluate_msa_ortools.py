@@ -298,7 +298,8 @@ def _demand_packing_route(customers, demands, capacity, reload_nodes, *, first=N
     return route
 
 
-def _add_forced_wait_constraints(routing, manager, transit_index, arrivals, travel, service, reload_nodes):
+def _add_forced_wait_constraints(routing, manager, transit_index, arrivals, travel, service, reload_nodes,
+                                 *, allow_start_reload=False):
     """Allow waiting only until the earliest release among unserved customers."""
     solver = routing.solver()
     latest_release = int(arrivals.max())
@@ -316,7 +317,8 @@ def _add_forced_wait_constraints(routing, manager, transit_index, arrivals, trav
     ]
     # A reload is a depot action between customers. On an empty vehicle at
     # the depot the environment advances to the next call before dispatch.
-    routing.NextVar(start).RemoveValues(sorted(reloads))
+    if not allow_start_reload:
+        routing.NextVar(start).RemoveValues(sorted(reloads))
     for index in reloads:
         routing.NextVar(index).RemoveValues(sorted(reloads - {index}) + [end])
 
@@ -371,7 +373,8 @@ def solve_scenario(
 
     started = time.monotonic()
     size = len(data["distance"])
-    manager = pywrapcp.RoutingIndexManager(size, 1, 0)
+    end_node = data.get("end_node", 0)
+    manager = pywrapcp.RoutingIndexManager(size, 1, [0], [end_node])
     routing = pywrapcp.RoutingModel(manager)
 
     dispatch_seeds = data.get("forced_wait_seeds")
@@ -412,7 +415,8 @@ def solve_scenario(
 
     if forced_wait:
         _add_forced_wait_constraints(
-            routing, manager, transit_index, arrivals, travel, service, data["reload_nodes"],
+            routing, manager, transit_index, arrivals.clip(min=0), travel, service, data["reload_nodes"],
+            allow_start_reload=data.get("allow_start_reload", False),
         )
     elif problem_name in TW_PROBLEMS:
         # Include enough room to visit every customer after the latest release
@@ -426,7 +430,7 @@ def solve_scenario(
         dimension = routing.GetDimensionOrDie("Time")
         solver = routing.solver()
         for node, (start, end) in enumerate(windows):
-            if node == 0:
+            if node in (0, end_node):
                 continue
             index = manager.NodeToIndex(node)
             dimension.CumulVar(index).SetMin(max(0, int(start)))
@@ -471,7 +475,7 @@ def solve_scenario(
             index = manager.NodeToIndex(node)
             routing.AddDisjunction([index], 0)
         for node in range(1, size):
-            if node not in data["reload_nodes"]:
+            if node != end_node and node not in data["reload_nodes"]:
                 dimension.SlackVar(manager.NodeToIndex(node)).SetValue(0)
 
     first_nodes = data.get("first_nodes", [])
@@ -497,7 +501,7 @@ def solve_scenario(
     customers = [
         node
         for node in range(1, size)
-        if node not in data["reload_nodes"]
+        if node != end_node and node not in data["reload_nodes"]
     ]
     first_customers = [node for node in first_nodes if node not in data["reload_nodes"]]
     first_reload = next((node for node in first_nodes if node in data["reload_nodes"]), None)
@@ -952,7 +956,8 @@ def solve_prepared_scenario(job):
 
 
 def evaluate_instance(
-    args, problem, item, ortec=None, executor=None, return_details=False
+    args, problem, item, ortec=None, executor=None, return_details=False, *,
+    scenario_factory=None, return_route=False,
 ):
     """Evaluate MSA, returning wall-clock runtime rather than summed worker time.
 
@@ -971,7 +976,9 @@ def evaluate_instance(
         if executor is None and workers > 1 else nullcontext(executor)
     )
     with pool_context as pool:
-        objective, details = _evaluate_instance(args, problem, item, ortec, pool, workers)
+        objective, details = _evaluate_instance(
+            args, problem, item, ortec, pool, workers, scenario_factory, return_route,
+        )
     runtime = time.perf_counter() - started
     details["wall_time_seconds"] = runtime
     if return_details:
@@ -979,7 +986,7 @@ def evaluate_instance(
     return objective, runtime
 
 
-def _evaluate_instance(args, problem, item, ortec, executor, workers):
+def _evaluate_instance(args, problem, item, ortec, executor, workers, scenario_factory, return_route):
     actual = dataset_to_input(item, args.problem, torch.device("cpu"))
     service_mean, service_std = service_time_parameters(actual)
     actual_source_ids = map_ortec_nodes(item, ortec) if ortec is not None else None
@@ -1007,9 +1014,10 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
         else:
             # Sample in the parent and finish the entire batch before solving.
             # Worker count and completion order cannot change the RNG sequence.
-            scenarios = []
-            for _ in range(args.scenarios):
-                scenarios.append(
+            if scenario_factory is not None:
+                scenarios = scenario_factory(actual, state, args.scenarios)
+            else:
+                scenarios = [
                     make_scenario(
                         problem,
                         args.problem,
@@ -1026,7 +1034,8 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
                         getattr(args, "arrival_skews", None),
                         **geography,
                     )
-                )
+                    for _ in range(args.scenarios)
+                ]
             jobs = [
                 (scenario, args.problem, time_limit_ms, no_improvement_ms)
                 for scenario in scenarios
@@ -1078,6 +1087,9 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
         )[0].item()
     else:
         objective = problem.get_costs(actual, pi)[0].item()
+    route = {}
+    if return_route:
+        route = {"tour": tour, "visit_times": state.get_solution(pi[:, 1:])[1].tolist()}
     return objective, {
         "solver_wall_time_seconds": solver_wall_time,
         "aggregate_solver_seconds": aggregate_solver_time,
@@ -1091,6 +1103,7 @@ def _evaluate_instance(args, problem, item, ortec, executor, workers):
         "action_policy": "vote_over_feasible_customers_and_depot",
         "service_times_mean": service_mean,
         "service_times_var": service_std ** 2,
+        **route,
     }
 
 
