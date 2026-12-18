@@ -7,7 +7,7 @@ from torch.utils.data import DataLoader
 from nets.dynamic_attention_model import DynamicAttentionModel
 from nets.encoders.transformer_encoder import TransformerEncoder
 from options import get_options
-from problems import PDCTRP, PDCTRPTW
+from problems import PDCTRP, PDCTRPTW, PDTRP
 from tests.test_time_window_slack import inputs
 from utils.data_utils import dataset_to_input
 from utils.training_data import make_training_dataset
@@ -105,3 +105,28 @@ def test_pdctrp_scaled_time_features_work_in_revealed_ppo_and_online_inference()
         single = dataset_to_input(samples[0], 'pdctrp', 'cpu')
         online, _, _ = model(single, mode='recursive')
         torch.testing.assert_close(online, cost[:1])
+
+
+def test_pdtrp_directed_travel_features_work_in_replay_and_online_dispatch():
+    data = inputs(PDTRP, full=True)
+    data["distance_matrix"][0, 0, 1] = 3
+    data["distance_matrix"][0, 1, 0] = 7
+    data["speed"].fill_(2.)
+    model = DynamicAttentionModel(PDTRP, 16, TransformerEncoder, 1, n_heads=2,
+                                  neighbors=-1, knn_strat="fixed", use_action_lookahead=True)
+    model.set_decode_type("greedy")
+    model.eval()
+    with torch.no_grad():
+        model.lookahead_bias[-1].weight.fill_(.2)
+        cost, old, trace = model(data, mode="revealed", record_decisions=True)
+        torch.testing.assert_close(trace.lookahead[0, 0, 1], torch.tensor([3., 7.]) / 60)
+        assert trace.lookahead[0, 0, 2].eq(0).all()
+        torch.testing.assert_close(model.score_decisions(data, trace), old, atol=2e-5, rtol=1e-5)
+        online, _, _ = model(data, mode="recursive")
+        torch.testing.assert_close(online, cost)
+
+        altered = {key: value.clone() for key, value in data.items()}
+        altered["distance_matrix"][:, 2, :] += 20
+        altered["distance_matrix"][:, :, 2] += 10
+        _, new, _ = model(altered, mode="revealed", record_decisions=True)
+        torch.testing.assert_close(new[:, 0], old[:, 0])

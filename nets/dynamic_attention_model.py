@@ -17,6 +17,7 @@ from torch.nn.utils.rnn import pack_sequence, pad_packed_sequence
 from utils.tensor_functions import compute_in_batches
 from utils import move_to, scale_time
 from problems.utils import nearest_neighbor_graph
+from problems.request_events import travel_time
 from nets.encoders.gnn_encoder import TimeEncoding
 from nets.encoders.tgnn_encoder import IncrementalUpdateEncoder
 from utils.policy_rollout import avoidable_wait_minutes, completion_costs, revealed_state
@@ -151,8 +152,8 @@ class DynamicAttentionModel(nn.Module):
         self.use_action_lookahead = use_action_lookahead or self.use_capacity_aware_lookahead
         if self.use_time_window_slack and not (self.is_pdtrptw or self.is_pdctrptw):
             raise ValueError('Time-window slack requires PDTRPTW or PDCTRPTW')
-        if self.use_action_lookahead and not (self.is_pdtrptw or self.is_pdctrptw):
-            raise ValueError('Action lookahead requires PDTRPTW or PDCTRPTW')
+        if self.use_action_lookahead and not (self.is_pdtrp or self.is_pdtrptw or self.is_pdctrptw):
+            raise ValueError('Action lookahead requires PDTRP, PDTRPTW or PDCTRPTW')
         if self.use_capacity_aware_lookahead and not self.is_pdctrptw:
             raise ValueError('Capacity-aware lookahead requires PDCTRPTW')
         self.recursively_remove_visited_nodes = recursively_remove_visited_nodes
@@ -240,7 +241,8 @@ class DynamicAttentionModel(nn.Module):
         if self.use_action_lookahead:
             # A warm start keeps the original logits and sampling RNG.
             with torch.random.fork_rng(devices=[]):
-                self.lookahead_bias = nn.Sequential(nn.Linear(5, 32), nn.Tanh(), nn.Linear(32, 1, bias=False))
+                feature_count = 2 if self.is_pdtrp else 5
+                self.lookahead_bias = nn.Sequential(nn.Linear(feature_count, 32), nn.Tanh(), nn.Linear(32, 1, bias=False))
             nn.init.zeros_(self.lookahead_bias[-1].weight)
 
     def set_decode_type(self, decode_type, temp=None):
@@ -861,7 +863,15 @@ class DynamicAttentionModel(nn.Module):
         return log_p
 
     def _get_action_lookahead(self, state, mask, candidate_indices=None):
-        features = action_lookahead_features(state, capacity_aware=self.use_capacity_aware_lookahead).unsqueeze(1)
+        if self.is_pdtrp:
+            rows = state.ids[:, 0]
+            horizon = state.time_horizon.reshape(-1, 1).expand(state.coords.size(0), 1)[rows]
+            from_vehicle = travel_time(state, state.distance_matrix[rows, state.prev_a[:, 0]])
+            to_depot = travel_time(state, state.distance_matrix[rows, :, 0])
+            features = torch.stack((from_vehicle / horizon, to_depot / horizon), dim=-1)
+        else:
+            features = action_lookahead_features(state, capacity_aware=self.use_capacity_aware_lookahead)
+        features = features.unsqueeze(1)
         if candidate_indices is not None:
             features = features.index_select(-2, candidate_indices)
         return features.masked_fill(mask.unsqueeze(-1), 0)

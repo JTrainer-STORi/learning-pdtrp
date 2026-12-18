@@ -218,7 +218,8 @@ def clip_grad_norms(param_groups, max_norm=math.inf):
     return grad_norms, grad_norms_clipped
 
 
-def train_epoch(model, optimizer, baseline, lr_scheduler, epoch, val_datasets, problem, tb_logger, wandb_run, opts):
+def train_epoch(model, optimizer, baseline, lr_scheduler, epoch, val_datasets, problem, tb_logger, wandb_run, opts,
+                *, training_dataset_factory=make_training_dataset):
     print("\nStart train epoch {}, lr={} for run {}".format(epoch, optimizer.param_groups[0]['lr'], opts.run_name))
     step = epoch * (opts.epoch_size // opts.batch_size)
     start_time = time.time()
@@ -233,7 +234,7 @@ def train_epoch(model, optimizer, baseline, lr_scheduler, epoch, val_datasets, p
 
     # Generate new training data for each epoch
     phase_started = time.time()
-    train_dataset = make_training_dataset(problem, opts, epoch)
+    train_dataset = training_dataset_factory(problem, opts, epoch)
     data_generation_seconds = time.time() - phase_started
     phase_started = time.time()
     train_dataset = baseline.wrap_dataset(train_dataset)

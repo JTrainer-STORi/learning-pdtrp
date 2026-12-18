@@ -1,5 +1,12 @@
 # Training PDCTRPTW on revealed customers
 
+## Boston road-network PPO
+
+The [Boston benchmark runbook](../boston-road-ppo/README.md) covers the matched
+profiled and shuffled training runs on the directed OSRM matrix. It includes the
+held-out address split, shared validation rule, nearest-neighbour comparison
+and HEC submission command.
+
 ## Larsen Poisson-arrival pilot
 
 The array runs Chapter 5 A/B/C on PDTRP, then Chapter 7 A/B crossed with

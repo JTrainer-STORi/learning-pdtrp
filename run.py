@@ -22,9 +22,10 @@ from reinforce_baselines import (
 )
 
 from utils import load_problem, torch_load_cpu
-from utils.training_data import make_validation_datasets
+from utils.training_data import make_training_dataset, make_validation_datasets
 
-def run_rl(opts) -> None:
+def run_rl(opts, *, training_dataset_factory=make_training_dataset,
+           validation_dataset_factory=make_validation_datasets) -> None:
     """
     Top Level Function for running RL experiments
     """
@@ -182,7 +183,7 @@ def run_rl(opts) -> None:
     lr_scheduler = optim.lr_scheduler.LambdaLR(optimizer, lambda epoch: opts.lr_decay ** epoch)
 
     # Shared held-out data uses a seed independent of initialization/training.
-    val_datasets = make_validation_datasets(problem, opts)
+    val_datasets = validation_dataset_factory(problem, opts)
 
     if opts.resume:
         epoch_resume = int(os.path.splitext(os.path.split(opts.resume)[-1])[0].split("-")[1])
@@ -210,7 +211,8 @@ def run_rl(opts) -> None:
             problem,
             tb_logger,
             wandb_run,
-            opts
+            opts,
+            training_dataset_factory=training_dataset_factory,
         )
 
     if tb_logger is not None:
