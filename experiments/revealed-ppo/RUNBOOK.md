@@ -7,6 +7,26 @@ profiled and shuffled training runs on the directed OSRM matrix. It includes the
 held-out address split, shared validation rule, nearest-neighbour comparison
 and HEC submission command.
 
+### Continue Boston array 27034232
+
+The continuation resumes all six `epoch-39.pt` training checkpoints and
+scores the endpoint at 80 and 120 completed epochs. Both checkpoints use
+the original 192 held-out routes per timing condition. The road pool and
+original checkpoints are read from their existing locations under
+`artifacts/road-networks/boston/ppo/`.
+
+After syncing the updated checkout to the HEC, run these commands from
+`$HOME`.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/boston-road-ppo/hec-boston-road-ppo-continue120.sh" .
+sbatch hec-boston-road-ppo-continue120.sh
+```
+
+Results are under `artifacts/road-networks/boston/ppo/hec/ARRAY_ID` in the
+checkout. Copy both `epoch-80/` and `epoch-120/`, each with six case directories,
+to compare the checkpoints with epoch 40.
+
 ## Larsen Poisson-arrival pilot
 
 The array runs Chapter 5 A/B/C on PDTRP, then Chapter 7 A/B crossed with

@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import re
 
 import numpy as np
 import torch
@@ -15,7 +16,7 @@ from options import get_options
 from problems import PDTRP
 from run import run_rl
 from train import set_decode_type
-from utils import load_model
+from utils import load_model, torch_load_cpu
 from utils.data_utils import dataset_to_input
 from utils.training_data import training_epoch_seed
 
@@ -127,10 +128,14 @@ def train(args, pool):
         options.append("--no_cuda")
     elif not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable")
+    if args.resume is not None:
+        options.extend(("--resume", str(args.resume)))
     opts = get_options(options)
     opts.boston_arm = args.arm
     opts.boston_pool_sha256 = file_hash(args.pool)
     opts.validation_seed = VAL_SEED
+    if args.resume is not None:
+        check_resume(args.resume, opts)
 
     def training_data(problem, opts, epoch):
         return BostonDays(pool, 0, args.arm, training_epoch_seed(opts, epoch), opts.epoch_size)
@@ -138,7 +143,33 @@ def train(args, pool):
     def validation_data(problem, opts):
         return [BostonDays(pool, 1, arm, VAL_SEED, opts.val_size) for arm in TRAIN_ARMS]
 
-    run_rl(opts, training_dataset_factory=training_data, validation_dataset_factory=validation_data)
+    run_rl(opts, training_dataset_factory=training_data, validation_dataset_factory=validation_data,
+           replay_validation_on_resume=args.resume is not None)
+
+
+def check_resume(checkpoint, opts):
+    epoch = re.fullmatch(r"epoch-(\d+)\.pt", checkpoint.name)
+    if epoch is None:
+        raise ValueError("Resume from an epoch-N.pt checkpoint containing the optimizer and RNG state")
+    previous = json.loads(checkpoint.with_name("args.json").read_text())
+    variable = {"n_epochs", "epoch_start", "output_dir", "resume", "run_name", "save_dir"}
+    current = json.loads(json.dumps(vars(opts)))
+    mismatched = [key for key, value in current.items()
+                  if key not in variable and previous.get(key) != value]
+    if mismatched:
+        raise ValueError(f"Resume settings differ from the original run: {', '.join(mismatched)}")
+    if opts.lr_decay != 1.:
+        raise ValueError("This continuation requires the original constant learning rate")
+    state = torch_load_cpu(str(checkpoint))
+    keys = {"model", "optimizer", "rng_state", "numpy_rng_state"}
+    if opts.use_cuda:
+        keys.add("cuda_rng_state")
+    if not keys.issubset(state):
+        raise ValueError("Resume checkpoint is missing model, optimizer or random-number state")
+    opts.epoch_start = int(epoch[1]) + 1
+    if opts.epoch_start != previous["epoch_start"] + previous["n_epochs"]:
+        raise ValueError("Resume from the final epoch of the previous training segment")
+    opts.boston_resume_sha256 = file_hash(checkpoint)
 
 
 @torch.inference_mode()
@@ -207,6 +238,7 @@ def main():
     trainer.add_argument("--val-every", type=int, default=5)
     trainer.add_argument("--updates", type=int, default=4)
     trainer.add_argument("--width", type=int, default=128)
+    trainer.add_argument("--resume", type=Path, help="Continue the same run from its final epoch checkpoint")
     trainer.add_argument("--out", type=Path, required=True)
     evaluator = commands.add_parser("evaluate")
     evaluator.add_argument("--checkpoint", type=Path, required=True)

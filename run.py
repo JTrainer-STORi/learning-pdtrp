@@ -10,7 +10,7 @@ import torch.optim as optim
 import wandb
 
 from options import get_options
-from train import train_epoch, get_inner_model
+from train import train_epoch, get_inner_model, validate
 
 from nets.dynamic_attention_model import DynamicAttentionModel
 from nets.encoders.factory import get_encoder_class
@@ -25,7 +25,8 @@ from utils import load_problem, torch_load_cpu
 from utils.training_data import make_training_dataset, make_validation_datasets
 
 def run_rl(opts, *, training_dataset_factory=make_training_dataset,
-           validation_dataset_factory=make_validation_datasets) -> None:
+           validation_dataset_factory=make_validation_datasets,
+           replay_validation_on_resume=False) -> None:
     """
     Top Level Function for running RL experiments
     """
@@ -193,6 +194,11 @@ def run_rl(opts, *, training_dataset_factory=make_training_dataset,
             np.random.set_state(load_data['numpy_rng_state'])
         if opts.use_cuda:
             torch.cuda.set_rng_state_all(load_data['cuda_rng_state'])
+        if replay_validation_on_resume:
+            # The final epoch checkpoint precedes validation. Recreate the
+            # validation DataLoader RNG draws before collecting another route.
+            for dataset in val_datasets:
+                validate(model, dataset, problem, opts)
         # Set the random states
         # Dumping of state was done before epoch callback, so do that now (model is loaded)
         baseline.epoch_callback(model, epoch_resume)

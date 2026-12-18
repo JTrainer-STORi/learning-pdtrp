@@ -31,6 +31,11 @@ if [[ $ARM == profiled && $SEED == 0 ]]; then
     BASELINE=(--with-nearest)
 fi
 
+if [[ ! -r $POOL ]]; then
+    printf 'Missing or unreadable Boston road pool at %s/%s\n' "$PWD" "$POOL" >&2
+    printf 'Upload boston-road-pool.npz to that path before submitting the array again.\n' >&2
+    exit 1
+fi
 sha256sum --check experiments/boston-road-ppo/pool.sha256
 srun --cpu-bind=cores python -u "$SCRIPT" --pool "$POOL" --device cuda train \
     --arm "$ARM" --seed "$SEED" --epochs 40 --epoch-size 3200 --batch-size 64 \
