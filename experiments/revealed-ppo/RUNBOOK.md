@@ -27,6 +27,26 @@ Results are under `artifacts/road-networks/boston/ppo/hec/ARRAY_ID` in the
 checkout. Copy both `epoch-80/` and `epoch-120/`, each with six case directories,
 to compare the checkpoints with epoch 40.
 
+### Continue Boston array 27035378 to 200 epochs
+
+Resume the six `epoch-119.pt` checkpoints from array 27035378. Each task
+trains another 80 epochs and scores its exact endpoints at epochs 160 and
+200 on the existing 192 held-out routes per timing condition. The launcher
+checks the archived checkpoint and settings hashes in
+`experiments/boston-road-ppo/resume-27035378.sha256`. It uses the road pool
+and the `epoch-120/` directory already on the HEC.
+
+After syncing the updated checkout to the HEC, submit from `$HOME`.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/boston-road-ppo/hec-boston-road-ppo-continue200.sh" .
+sbatch hec-boston-road-ppo-continue200.sh
+```
+
+Copy `epoch-160/` and `epoch-200/` from the new
+`artifacts/road-networks/boston/ppo/hec/ARRAY_ID` directory for the paired
+comparison with epoch 120.
+
 ## Larsen Poisson-arrival pilot
 
 The array runs Chapter 5 A/B/C on PDTRP, then Chapter 7 A/B crossed with

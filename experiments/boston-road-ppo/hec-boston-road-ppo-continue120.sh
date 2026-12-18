@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --partition=astro
 #SBATCH --job-name=boston-ppo-continue
-#SBATCH --array=1-6%3
+#SBATCH --array=1-6
 #SBATCH --gres=gpu:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
