@@ -41,6 +41,14 @@ def timed_heuristic(method, problem, actual):
     return route_cost(problem, problem.NAME, actual, tour, times).item(), tour, times, perf_counter() - start, {}
 
 
+def timed_online(args, problem, actual):
+    start = perf_counter()
+    value, _, tour, details = evaluate_online(args, problem, actual, return_details=True,
+                                               finish_at_depot=True, return_route=True)
+    times = details.pop("visit_times")
+    return value, tour, times, perf_counter() - start, details
+
+
 def classical(args, problem, actual):
     rules = [nearest_neighbour, first_come_first_served]
     if problem.NAME in WITH_WINDOWS:
@@ -48,13 +56,10 @@ def classical(args, problem, actual):
     for rule in rules:
         yield rule.__name__, None, timed_heuristic(rule, problem, actual)
 
-    start = perf_counter()
-    value, _, tour, details = evaluate_online(args, problem, actual, return_details=True,
-                                               finish_at_depot=True, return_route=True)
-    times = details.pop("visit_times")
-    online_elapsed = perf_counter() - start
-    yield "online_ortools", None, (value, tour, times, online_elapsed, details)
+    online = timed_online(args, problem, actual)
+    yield "online_ortools", None, online
 
+    value, tour, _, _, _ = online
     seeds = (("matched_online_ortools", value, tour),) if problem.NAME not in WITH_WINDOWS else ()
     oracle, elapsed, oracle_tour, report = evaluate_static(args, problem, actual, online_seeds=seeds,
                                                             return_details=True)
@@ -133,6 +138,8 @@ def run(args):
             seed = instance_seed(args.seed, index)
             if args.method == "classical":
                 routes = classical(args, problem, actual)
+            elif args.method == "online-ortools":
+                routes = (("online_ortools", None, timed_online(args, problem, actual)),)
             else:
                 routes = msa_routes(args, problem, actual, sample, pool, stops, seed, executor, model)
             for method, prior, (objective, tour, times, runtime, details) in routes:
@@ -170,7 +177,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("method", choices=("classical", "ortools-msa", "ppo-msa"))
+    parser.add_argument("method", choices=("classical", "online-ortools", "ortools-msa", "ppo-msa"))
     parser.add_argument("--problem", choices=VARIANTS, required=True)
     parser.add_argument("--test-arm", choices=TEST_ARMS, required=True)
     parser.add_argument("--pool", type=Path, default=POOL)
@@ -190,17 +197,22 @@ def main():
     parser.add_argument("--static-time-ms", type=int, default=60_000)
     parser.add_argument("--static-no-improvement-ms", type=int, default=10_000)
     parser.add_argument("--solver-time-ms", type=int, default=100)
-    parser.add_argument("--solver-no-improvement-ms", type=int, default=100)
+    stopping = parser.add_mutually_exclusive_group()
+    stopping.add_argument("--solver-no-improvement-ms", type=int, default=100)
+    stopping.add_argument("--solver-time-limit-only", dest="solver_no_improvement_ms", action="store_const", const=None,
+                          help="Use only the per-scenario search time cap for OR-Tools MSA")
     args = parser.parse_args()
     if args.method == "ppo-msa" and args.checkpoint is None:
         parser.error("PPO + MSA requires --checkpoint")
     if args.method != "ppo-msa" and args.device != "cpu":
-        parser.error("Classical and OR-Tools MSA benchmarks run on CPU")
+        parser.error("The classical and OR-Tools benchmarks run on CPU")
     if args.offset < 0 or args.offset + args.num_samples > 192 or min(
             args.num_samples, args.scenarios, args.candidates, args.workers, args.online_time_ms,
             args.online_no_improvement_ms, args.static_time_ms, args.static_no_improvement_ms,
-            args.solver_time_ms, args.solver_no_improvement_ms) < 1:
+            args.solver_time_ms) < 1:
         parser.error("Evaluation bounds and budgets must be positive and fit within the 192 archived test days")
+    if args.solver_no_improvement_ms is not None and args.solver_no_improvement_ms < 1:
+        parser.error("Solver no-improvement patience must be positive")
     if len(set(args.priors)) != len(args.priors):
         parser.error("Each scenario prior must be specified once")
     args.max_trips = 9  # Legacy evaluator argument. It does not restrict optional reloads.

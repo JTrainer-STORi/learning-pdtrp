@@ -3,6 +3,7 @@
 import csv
 import importlib.util
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -137,6 +138,45 @@ def test_boston_ortools_replan_ends_at_the_real_depot():
     solution = solve_scenario(scenario, "pdtrp", 20, return_details=True)
     assert solution["route"] == [1]
     assert solution["solver_objective"] == 8.
+
+
+def test_online_budget_runs_only_online_ortools(tmp_path, monkeypatch, pool):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    import benchmarks
+
+    pool_file = tmp_path / "pool.npz"
+    np.savez(pool_file, **pool)
+    output = tmp_path / "offset-1.csv"
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An online-only sweep should not call the heuristics or oracle")
+
+    monkeypatch.setattr(benchmarks, "timed_heuristic", unexpected)
+    monkeypatch.setattr(benchmarks, "evaluate_static", unexpected)
+    benchmarks.run(SimpleNamespace(method="online-ortools", problem="pdtrptw", test_arm="shifted",
+                                    pool=pool_file, out=output, offset=1, num_samples=1, seed=819575,
+                                    device="cpu", max_trips=9, online_time_ms=5, online_no_improvement_ms=5))
+    with output.open() as stream:
+        row, = csv.DictReader(stream)
+    assert (row["method"], row["sample"], row["test_arm"]) == ("online_ortools", "1", "shifted")
+    assert float(row["objective"]) == pytest.approx(float(row["driving_minutes"]) + float(row["lateness_minutes"]))
+
+
+@pytest.mark.parametrize(("flags", "patience"), [([], 100), (["--solver-time-limit-only"], None)])
+def test_msa_can_match_the_historical_time_cap(tmp_path, monkeypatch, flags, patience):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    import benchmarks
+
+    captured = []
+    monkeypatch.setattr(sys, "argv", ["benchmarks.py", "ortools-msa", "--problem", "pdctrptw",
+                                    "--test-arm", "profiled", "--out", str(tmp_path / "test.csv"),
+                                    "--solver-time-ms", "1000", *flags])
+    monkeypatch.setattr(benchmarks, "run", captured.append)
+    monkeypatch.setattr(benchmarks.torch, "set_num_threads", lambda *_: None)
+    monkeypatch.setattr(benchmarks.torch, "set_float32_matmul_precision", lambda *_: None)
+    benchmarks.main()
+    args, = captured
+    assert args.solver_time_ms == 1000 and args.solver_no_improvement_ms == patience
 
 
 def test_boston_resume_matches_uninterrupted_training(tmp_path, experiment, pool):

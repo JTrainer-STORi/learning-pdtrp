@@ -68,3 +68,75 @@ PYTHONPATH=. .venv/bin/python experiments/boston-road-ppo/summarize_benchmarks.p
 The summarizer checks completeness and matching fingerprints. It reports means
 and 95th percentiles alongside paired objective savings and day-bootstrap
 intervals. PPO effects are reported by checkpoint seed.
+
+## Longer online OR-Tools replans on the time-window variants
+
+`hec-boston-road-online-budget.sh` evaluates 1 s and 5 s per-replan search caps
+on the first 48 held-out days for each of PDTRPTW and PDCTRPTW under profiled,
+shuffled and shifted calls. The 100 ms controls are the matching online
+OR-Tools rows from array `27046179`. All three budgets use the same road pool
+and online dispatch code. A solve uses the same cap for search and
+no-improvement patience, as at 100 ms.
+
+Submit from your HEC home directory after syncing the checkout.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/boston-road-ppo/hec-boston-road-online-budget.sh" .
+sbatch hec-boston-road-online-budget.sh
+```
+
+The array writes `solve-1000ms/` and `solve-5000ms/` under its usual
+`artifacts/road-networks/boston/ppo/hec/ARRAY_ID/` directory. Copy that array
+directory back. The comparison checks matching fingerprints and solver
+settings before reporting paired objective and lateness savings, P95 objective
+and runtime at all three caps.
+
+```bash
+PYTHONPATH=. .venv/bin/python experiments/boston-road-ppo/summarize_ortools_budgets.py \
+    "$HOME/luna/hec/ONLINE_SWEEP_ID" \
+    --out results/customer-generation/boston-road-ortools-budgets
+```
+
+## OR-Tools MSA at the uniform benchmark budgets
+
+These four arrays match the scenario counts, per-scenario hard time caps and
+worker allocations from the earlier uniform MSA runs. The clock is the sole
+search stopping limit. Each task allocates one core per scenario plus one
+parent core. [Uniform benchmark settings](../revealed-ppo/RUNBOOK.md#solver-baselines-on-uniform-test-data)
+· [HEC parallel jobs](https://lancaster-hec.readthedocs.io/en/latest/parallel.html)
+
+| Launcher | Scenarios | Search per scenario | CPUs per task |
+|---|---:|---:|---:|
+| `hec-boston-road-msa-k5-1s.sh` | 5 | 1 s | 6 |
+| `hec-boston-road-msa-k10-1s.sh` | 10 | 1 s | 11 |
+| `hec-boston-road-msa-k20-1s.sh` | 20 | 1 s | 21 |
+| `hec-boston-road-msa-k10-5s.sh` | 10 | 5 s | 11 |
+
+Each evaluates the first 48 held-out Boston days in each problem and call-timing
+condition, with both profiled and shuffled future priors and the same scenario
+seed as array `27046180`. Once all calls have arrived, the planner solves one
+scenario for the fully revealed queue. The archived 20 × 100 ms results
+provide a matched Boston reference. At that budget the original array used
+four workers.
+
+From your HEC home directory after syncing the checkout, run:
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/boston-road-ppo/"hec-boston-road-msa-k{5-1s,10-1s,20-1s,10-5s}.sh .
+sbatch hec-boston-road-msa-k5-1s.sh
+sbatch hec-boston-road-msa-k10-1s.sh
+sbatch hec-boston-road-msa-k20-1s.sh
+sbatch hec-boston-road-msa-k10-5s.sh
+```
+
+Copy the four array directories back from
+`artifacts/road-networks/boston/ppo/hec/ARRAY_ID/`. The summarizer checks the
+solver budgets, worker counts, fingerprints and seeds, then reports mean and
+P95 objective, lateness and runtime with paired savings.
+
+```bash
+PYTHONPATH=. .venv/bin/python experiments/boston-road-ppo/summarize_msa_budgets.py \
+    --k5-1s "$HOME/luna/hec/K5_1S_ID" --k10-1s "$HOME/luna/hec/K10_1S_ID" \
+    --k20-1s "$HOME/luna/hec/K20_1S_ID" --k10-5s "$HOME/luna/hec/K10_5S_ID" \
+    --out results/customer-generation/boston-road-msa-budgets
+```
