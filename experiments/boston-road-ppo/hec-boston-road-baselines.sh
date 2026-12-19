@@ -5,7 +5,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=4G
-#SBATCH --time=01:30:00
+#SBATCH --time=0
 #SBATCH --output=boston-baselines.%A_%a.out
 
 source /etc/profile
@@ -31,5 +31,5 @@ export PYTHONPATH="$PWD" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 sha256sum --check experiments/boston-road-ppo/pool.sha256
 srun --cpu-bind=cores python -u "$SCRIPT" classical --problem "$PROBLEM" --test-arm "$TEST_ARM" \
     --offset "$OFFSET" --num-samples "$NUM_SAMPLES" --online-time-ms 100 --online-no-improvement-ms 100 \
-    --static-time-ms 60000 --static-no-improvement-ms 10000 \
+    --static-no-improvement-ms 60000 \
     --out "$ROOT/$PROBLEM/$TEST_ARM/offset-$OFFSET.csv"

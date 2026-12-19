@@ -8,14 +8,16 @@ lateness, reloads, return time, runtime and route.
 
 | Script | Methods and budgets |
 |---|---|
-| `hec-boston-road-baselines.sh` | Nearest neighbour, first-come-first-served, online OR-Tools and clairvoyant OR-Tools. Adds earliest deadline and window lookahead for the TW problems. Online uses a 100 ms search cap per replan. The oracle has a 60-second search cap and stops after 10 seconds without improvement. |
+| `hec-boston-road-baselines.sh` | Nearest neighbour, first-come-first-served, online OR-Tools and clairvoyant OR-Tools. Adds earliest deadline and window lookahead for the TW problems. Online uses a 100 ms search cap per replan. The oracle stops after 60 seconds without improvement, with no total cap per solve. |
 | `hec-boston-road-ortools-msa.sh` | OR-Tools MSA under both future priors, with 20 scenarios per decision while unrevealed calls remain, up to 100 ms search per scenario, and four solver workers. |
 | `hec-boston-road-ppo-msa.sh` | Greedy PPO and PPO + MSA under both future priors, for all six final checkpoints per problem. Uses 20 scenarios while unrevealed calls remain and up to three PPO-ranked customer candidates, plus a feasible depot action in capacity problems. |
 
 Online OR-Tools replans from the vehicle's current position through the revealed
 queue to the physical depot. For the non-time-window oracle, the same day's
 online route is a feasible incumbent and the solver uses the simulator's forced
-waiting rule. The oracle runs with advance knowledge and a finite search budget.
+waiting rule. Archived Boston array `27046179` used 10 seconds without
+improvement and a 60-second per-solve cap for the clairvoyant rows. The
+launcher now matches the 60-second patience used in the earlier oracle runs.
 
 ## What the MSA priors know
 

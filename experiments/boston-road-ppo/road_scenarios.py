@@ -10,7 +10,7 @@ from utils.ortools_baselines import scenario_from_nodes
 
 
 class BostonRoadScenarios:
-    def __init__(self, pool, actual_ids, problem, prior, seed, *, for_ortools):
+    def __init__(self, pool, actual_ids, problem, prior, seed, *, for_ortools, district_profiles=None):
         self.pool = pool
         self.actual_ids = actual_ids
         self.problem = problem
@@ -18,6 +18,8 @@ class BostonRoadScenarios:
         self.for_ortools = for_ortools
         self.seed = seed
         self.query = 0
+        self.district_profiles = (PROFILES[np.arange(len(pool["labels"])) % len(PROFILES)]
+                                  if district_profiles is None else district_profiles)
         self.groups = [np.flatnonzero((pool["splits"] == 0) & (pool["districts"] == zone))
                        for zone in range(len(pool["labels"]))]
 
@@ -71,7 +73,7 @@ class BostonRoadScenarios:
         districts = self.pool["districts"][future]
         edges = np.arange(5) * 60.
         starts = np.minimum(edges + 60, np.maximum(now, edges))
-        rules = (.85 * PROFILES[districts % len(PROFILES)] + .15 / 5) * (edges + 60 - starts)
+        rules = (.85 * self.district_profiles[districts] + .15 / 5) * (edges + 60 - starts)
         cdf = rules.cumsum(axis=1) / rules.sum(axis=1, keepdims=True)
         hours = (rng.random((size, 1)) > cdf[:, :-1]).sum(axis=1)
         latent = rng.uniform(starts[hours], edges[hours] + 60)

@@ -194,8 +194,9 @@ def main():
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--online-time-ms", type=int, default=100)
     parser.add_argument("--online-no-improvement-ms", type=int, default=100)
-    parser.add_argument("--static-time-ms", type=int, default=60_000)
-    parser.add_argument("--static-no-improvement-ms", type=int, default=10_000)
+    parser.add_argument("--static-time-ms", type=int, help="Optional total search cap per clairvoyant solve")
+    parser.add_argument("--static-no-improvement-ms", type=int, default=60_000,
+                        help="Stop a clairvoyant solve this many milliseconds after its last improvement")
     parser.add_argument("--solver-time-ms", type=int, default=100)
     stopping = parser.add_mutually_exclusive_group()
     stopping.add_argument("--solver-no-improvement-ms", type=int, default=100)
@@ -208,9 +209,11 @@ def main():
         parser.error("The classical and OR-Tools benchmarks run on CPU")
     if args.offset < 0 or args.offset + args.num_samples > 192 or min(
             args.num_samples, args.scenarios, args.candidates, args.workers, args.online_time_ms,
-            args.online_no_improvement_ms, args.static_time_ms, args.static_no_improvement_ms,
+            args.online_no_improvement_ms, args.static_no_improvement_ms,
             args.solver_time_ms) < 1:
         parser.error("Evaluation bounds and budgets must be positive and fit within the 192 archived test days")
+    if args.static_time_ms is not None and args.static_time_ms < 1:
+        parser.error("Clairvoyant search time cap must be positive")
     if args.solver_no_improvement_ms is not None and args.solver_no_improvement_ms < 1:
         parser.error("Solver no-improvement patience must be positive")
     if len(set(args.priors)) != len(args.priors):

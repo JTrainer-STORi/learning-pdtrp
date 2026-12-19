@@ -2,6 +2,7 @@
 
 import csv
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -59,6 +60,106 @@ def test_boston_variant_pairs_match_geometry_load_and_citywide_schedule(experime
         assert 2 * case["vehicle_capacity"].item() < case["demand"].sum().item() < 3
 
 
+def test_boston_conditional_prior_pairs_clocks_and_respects_observed_counts(monkeypatch, experiment, pool):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    from prior_pilot import PRIORS, Pilot
+
+    pilot = Pilot(SimpleNamespace(training_seed=228, train_days=128), pool)
+    days = experiment.BostonDays(pool, 2, "profiled", 7, 1)
+    order, calls = days.draw(0)
+    for clock in (0., 120., float(np.sort(calls)[-2]), float(calls.max())):
+        visible = calls <= clock
+        common_time_slots = None
+        for prior in PRIORS:
+            future, slots = pilot.scenarios("profiled", prior, order[visible], calls[visible], clock, 16, [7, 123])
+            assert future.shape == slots.shape == (16, (calls > clock).sum())
+            assert np.all(slots > clock)
+            assert np.all(pool["splits"][future] == 0)
+            if common_time_slots is None:
+                common_time_slots = slots
+            np.testing.assert_array_equal(slots, common_time_slots)
+            for nodes in future:
+                assert len(np.unique(nodes)) == len(nodes)
+                counts = np.bincount(pool["districts"][np.r_[order[visible][1:], nodes]])
+                active = counts[counts > 0]
+                assert len(active) == 5
+                assert np.all((active >= 4) & (active <= 14))
+
+
+def test_boston_wave_changes_timing_with_matched_geometry(monkeypatch, experiment, pool):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    from conditional_prior import wave_profiles
+
+    profiles, shifts = wave_profiles(pool)
+    original = experiment.BostonDays(pool, 2, "profiled", 7, 4)
+    wave = experiment.BostonDays(pool, 2, "profiled", 7, 4, district_profiles=profiles)
+    shuffle = experiment.BostonDays(pool, 2, "shuffled", 7, 4)
+    wave_shuffle = experiment.BostonDays(pool, 2, "shuffled", 7, 4, district_profiles=profiles)
+    assert any(stronger for _, _, stronger in shifts)
+    changed = False
+    for day in range(len(original)):
+        order, calls = original.draw(day)
+        wave_order, wave_calls = wave.draw(day)
+        np.testing.assert_array_equal(order, wave_order)
+        np.testing.assert_array_equal(calls == 0, wave_calls == 0)
+        np.testing.assert_array_equal(np.sort(calls), np.sort(wave_calls))
+        for shuffled, wave_shuffled in zip(shuffle.draw(day), wave_shuffle.draw(day), strict=True):
+            np.testing.assert_array_equal(shuffled, wave_shuffled)
+        changed |= not np.array_equal(calls, wave_calls)
+    assert changed
+
+
+def test_boston_district_wave_only_calls_stay_in_their_waves(experiment, pool):
+    pattern = experiment.DISTRICT_WAVES
+    data = {arm: experiment.BostonDays(pool, 2, arm, 7, 16, arrival_pattern=pattern)
+            for arm in experiment.TEST_ARMS}
+    original = experiment.BostonDays(pool, 2, "profiled", 7, 16)
+    wave_ids = experiment.district_wave_index(np.arange(len(pool["labels"])))
+    np.testing.assert_array_equal(np.bincount(wave_ids), [4, 4, 4])
+    for day in range(len(original)):
+        order, calls = data["profiled"].draw(day)
+        expected_order, expected_calls = original.draw(day)
+        np.testing.assert_array_equal(order, expected_order)
+        np.testing.assert_array_equal(calls == 0, expected_calls == 0)
+        assert np.count_nonzero(calls[1:] == 0) == experiment.ADVANCE
+        shuffled_order, shuffled_calls = data["shuffled"].draw(day)
+        np.testing.assert_array_equal(shuffled_order, order)
+        np.testing.assert_array_equal(shuffled_calls == 0, calls == 0)
+        np.testing.assert_array_equal(np.sort(shuffled_calls), np.sort(calls))
+        for arm, scale in (("profiled", experiment.WAVE_DISTRICT_SHIFT),
+                           ("shifted", experiment.WAVE_SHIFTED_DISTRICT_SHIFT)):
+            wave_order, wave_calls = data[arm].draw(day)
+            np.testing.assert_array_equal(wave_order, order)
+            np.testing.assert_array_equal(wave_calls == 0, calls == 0)
+            positive = wave_calls > 0
+            centres = experiment.WAVE_CENTRES[wave_ids[pool["districts"][wave_order[positive]]]]
+            width = experiment.WAVE_HALF_WIDTH + experiment.WAVE_DAY_SHIFT + scale
+            assert np.all(np.abs(wave_calls[positive] - centres) <= width)
+            assert np.all(wave_calls[positive] < experiment.HORIZON)
+
+
+def test_boston_wave_pilot_pairs_future_addresses_and_clock(monkeypatch, experiment, pool):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    from district_wave_pilot import DistrictWavePilot, align_with_waves
+
+    np.testing.assert_array_equal(
+        align_with_waves(np.array([10, 11, 12, 13]), np.array([0, 1, 1, 2]), np.array([0, 0, 1, 1])),
+        [10, 13, 11, 12],
+    )
+    pilot = DistrictWavePilot(SimpleNamespace(training_seed=52, train_days=128), pool)
+    for arm in experiment.TRAIN_ARMS:
+        days = experiment.BostonDays(pool, 2, arm, 7, 1, arrival_pattern=experiment.DISTRICT_WAVES)
+        order, calls = days.draw(0)
+        for clock in (0., 120., float(np.sort(calls)[-2]), float(calls.max())):
+            known = calls <= clock
+            profiled, wave_slots = pilot.scenarios(arm, "profiled", order[known], calls[known], clock, 8, [17])
+            shuffled, control_slots = pilot.scenarios(arm, "shuffled", order[known], calls[known], clock, 8, [17])
+            np.testing.assert_array_equal(wave_slots, control_slots)
+            np.testing.assert_array_equal(np.sort(profiled, axis=1), np.sort(shuffled, axis=1))
+            assert np.all(wave_slots > clock)
+            assert np.all(pool["splits"][profiled] == 0)
+
+
 @pytest.mark.parametrize("problem_name", ["pdctrp", "pdtrptw", "pdctrptw"])
 def test_boston_variant_route_verification(experiment, pool, problem_name):
     data = experiment.BostonDays(pool, 2, "profiled", 7, 1, problem_name)
@@ -70,6 +171,10 @@ def test_boston_variant_route_verification(experiment, pool, problem_name):
     tour, times = heuristic(problem, inputs)
     objective = experiment.route_cost(problem, problem_name, inputs, tour, times).item()
     result = experiment.route_metrics(problem_name, pool, stops, sample, tour, times, objective)
+    assert "tour" not in result and "visit_times" not in result
+    saved = experiment.route_metrics(problem_name, pool, stops, sample, tour, times, objective, save_routes=True)
+    assert json.loads(saved["tour"]) == tour[0].tolist()
+    assert json.loads(saved["visit_times"]) == times.flatten().tolist()
     assert result["objective"] == pytest.approx(result["driving_minutes"] + result["lateness_minutes"])
     if "demand" in sample:
         assert result["depot_reloads"] >= 2
@@ -183,11 +288,11 @@ def test_boston_resume_matches_uninterrupted_training(tmp_path, experiment, pool
     pool_file = tmp_path / "pool.npz"
     np.savez(pool_file, **pool)
 
-    def train(folder, epochs, resume=None, arm="profiled"):
+    def train(folder, epochs, resume=None, arm="profiled", arrival_pattern=experiment.DEFAULT_ARRIVAL_PATTERN):
         experiment.train(SimpleNamespace(
             device="cpu", seed=0, arm=arm, epochs=epochs, epoch_size=4, batch_size=2,
             updates=2, val_size=2, val_every=1, width=16, out=tmp_path / folder,
-            pool=pool_file, resume=resume,
+            pool=pool_file, resume=resume, arrival_pattern=arrival_pattern,
         ), pool)
 
     threads = torch.get_num_threads()
@@ -196,8 +301,14 @@ def test_boston_resume_matches_uninterrupted_training(tmp_path, experiment, pool
         train("continuous", 3)
         train("first", 1)
         starting_point, = (tmp_path / "first").glob("*/*/epoch-0.pt")
+        sidecar = starting_point.with_name("args.json")
+        old_args = json.loads(sidecar.read_text())
+        del old_args["boston_arrival_pattern"]
+        sidecar.write_text(json.dumps(old_args))
         with pytest.raises(ValueError, match="boston_arm"):
             train("wrong-arm", 1, starting_point, arm="shuffled")
+        with pytest.raises(ValueError, match="boston_arrival_pattern"):
+            train("wrong-pattern", 1, starting_point, arrival_pattern=experiment.DISTRICT_WAVES)
         train("second", 1, starting_point)
         midpoint, = (tmp_path / "second").glob("*/*/epoch-1.pt")
         train("continued", 1, midpoint)

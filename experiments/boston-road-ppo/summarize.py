@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from experiment import TEST_ARMS, TRAIN_ARMS, WITH_WINDOWS
+from experiment import DEFAULT_ARRIVAL_PATTERN, TEST_ARMS, TRAIN_ARMS, WITH_WINDOWS
 
 
 BASE_FIELDS = ("driving_minutes", "road_km", "request_delay", "return_minutes", "district_crossings")
@@ -21,9 +21,9 @@ def read_evaluations(root, seeds):
     for path in sorted(root.glob("*/test.csv")):
         manifest = json.loads(path.with_suffix(".json").read_text())
         key = (manifest["pool_sha256"], manifest["sample_seed"], manifest["test_size"],
-               manifest.get("problem", "pdtrp"))
+               manifest.get("problem", "pdtrp"), manifest.get("arrival_pattern", DEFAULT_ARRIVAL_PATTERN))
         if manifest_key is not None and key != manifest_key:
-            raise ValueError("Evaluation files use different problems, pools, sample seeds or test sizes")
+            raise ValueError("Evaluation files use different problems, pools, sample seeds, test sizes or arrival patterns")
         manifest_key = key
         with path.open() as stream:
             for row in csv.DictReader(stream):
