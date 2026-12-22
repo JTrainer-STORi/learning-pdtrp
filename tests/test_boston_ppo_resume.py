@@ -183,14 +183,19 @@ def test_boston_variant_route_verification(experiment, pool, problem_name):
 
 
 @pytest.mark.parametrize("problem_name", ["pdtrp", "pdctrptw"])
-def test_boston_msa_pairs_use_only_revealed_data_and_directed_road_arcs(monkeypatch, experiment, pool, problem_name):
+@pytest.mark.parametrize("pattern", ["hourly-profiles", "district-waves"])
+def test_boston_msa_pairs_use_only_revealed_data_and_directed_road_arcs(
+        monkeypatch, experiment, pool, problem_name, pattern):
     from evaluate_ppo_msa import scenario_state
 
     monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
     from road_scenarios import BostonRoadScenarios
+    from wave_prior import DistrictWavePrior
+
+    waves = DistrictWavePrior(pool, 52, 128) if pattern == experiment.DISTRICT_WAVES else None
 
     pool["travel_minutes"] += np.triu(np.ones_like(pool["travel_minutes"]), k=1)
-    data = experiment.BostonDays(pool, 2, "profiled", 7, 1, problem_name)
+    data = experiment.BostonDays(pool, 2, "profiled", 7, 1, problem_name, arrival_pattern=pattern)
     order, calls = data.draw(0)
     problem = experiment.load_problem(problem_name)
     actual = experiment.dataset_to_input(data.sample(0, order, calls), problem_name, torch.device("cpu"))
@@ -199,7 +204,7 @@ def test_boston_msa_pairs_use_only_revealed_data_and_directed_road_arcs(monkeypa
     hidden = live.not_arrived_[0, 0].numpy()
 
     def make(arm, actual=actual, order=order):
-        factory = BostonRoadScenarios(pool, order, problem_name, arm, 222, for_ortools=False)
+        factory = BostonRoadScenarios(pool, order, problem_name, arm, 222, for_ortools=False, wave_prior=waves)
         return factory(actual, live, 3)
 
     profiled, shuffled = make("profiled"), make("shuffled")
@@ -218,6 +223,11 @@ def test_boston_msa_pairs_use_only_revealed_data_and_directed_road_arcs(monkeypa
         assert len(future) == 51 - len(known)
         assert (left["arrival_times"][future] > 0).all()
         assert (left["service"][future] == 3.).all()
+        if waves is not None:
+            offsets = np.abs(left["arrival_times"][future, None] - experiment.WAVE_CENTRES)
+            assert (offsets.min(axis=1) <= 36.).all()
+            if "demand" in left:
+                np.testing.assert_array_equal(left["demand"], right["demand"])
         if "demand" in left:
             np.testing.assert_array_equal(left["demand"], hidden_changed["demand"])
             np.testing.assert_array_equal(left["windows"], hidden_changed["windows"])
@@ -328,3 +338,55 @@ def test_boston_resume_matches_uninterrupted_training(tmp_path, experiment, pool
         actual_epoch, = csv.DictReader(stream)
     for key in ("epoch", "epoch_data_seed", "val1_objective", "val2_objective"):
         assert actual_epoch[key] == expected_epoch[key]
+
+def test_wave_prior_can_finish_a_late_shifted_day(monkeypatch, pool):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    from wave_prior import DistrictWavePrior
+
+    prior = DistrictWavePrior(pool, 52, 16)
+    slots = prior.future_clocks(np.random.default_rng(8), np.arange(35), 292., 10)
+    assert slots.shape == (10, 1)
+    assert ((slots > 292.) & (slots <= 299.)).all()
+
+
+def test_boston_benchmarks_pair_ppo_with_solver_controls(monkeypatch):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    from summarize_benchmarks import METRICS, summarize
+
+    runs = {}
+    for method, prior, value in (("greedy_ppo", "", 10), ("ppo_msa", "profiled", 9),
+                                 ("online_ortools", "", 14), ("ortools_msa", "profiled", 11)):
+        arm, seed = ("profiled", "1") if "ppo" in method else ("", "")
+        runs["pdtrp", "profiled", method, prior, arm, seed] = {0: dict.fromkeys(METRICS, value)}
+    _, effects = summarize(runs)
+    gains = {row["contrast"]: row["mean_savings"] for row in effects}
+    assert gains["greedy_ppo vs online_ortools"] == 4
+    assert gains["ppo_msa profiled vs ortools_msa profiled"] == 2
+
+
+def test_wave_online_budgets_share_days_and_compare_separately(tmp_path, monkeypatch, pool):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    import benchmarks
+    from summarize_benchmarks import read_shards, summarize
+
+    pool_file = tmp_path / "pool.npz"
+    np.savez(pool_file, **pool)
+    solve = benchmarks.timed_online
+
+    def short_solve(args, problem, actual):
+        short = SimpleNamespace(**vars(args))
+        short.online_time_ms = short.online_no_improvement_ms = 10
+        return solve(short, problem, actual)
+
+    monkeypatch.setattr(benchmarks, "timed_online", short_solve)
+    for budget, method in [(1000, "online-ortools"), (5000, "classical")]:
+        output = tmp_path / f"solve-{budget}ms" / "offset-0.csv"
+        benchmarks.run(SimpleNamespace(
+            method=method, problem="pdtrp", test_arm="profiled", arrival_pattern="district-waves",
+            pool=pool_file, out=output, offset=0, num_samples=1, seed=819575, device="cpu", max_trips=9,
+            online_time_ms=budget, online_no_improvement_ms=budget, static_time_ms=100,
+            static_no_improvement_ms=20,
+        ))
+    runs = read_shards([tmp_path])
+    _, effects = summarize(runs)
+    assert any(row["contrast"] == "online_ortools_5s vs online_ortools_1s" for row in effects)

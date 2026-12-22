@@ -15,9 +15,11 @@ from evaluate_model_free import cost as route_cost, earliest_deadline, first_com
 from evaluate_msa_ortools import create_scenario_executor, evaluate_instance, instance_seed
 from evaluate_online_ortools import evaluate_online
 from evaluate_ppo_msa import evaluate_route
-from experiment import (BostonDays, CUSTOMERS, POOL, TEST_ARMS, TEST_SEED, TRAIN_ARMS, VARIANTS, WITH_WINDOWS,
+from experiment import (ARRIVAL_PATTERNS, DEFAULT_ARRIVAL_PATTERN, DISTRICT_WAVES,
+                        BostonDays, CUSTOMERS, POOL, TEST_ARMS, TEST_SEED, TRAIN_ARMS, VARIANTS, WITH_WINDOWS,
                         case_fingerprint, file_hash, route_metrics, window_lookahead)
 from road_scenarios import BostonRoadScenarios
+from wave_prior import DistrictWavePrior
 from train import set_decode_type
 from utils import load_model, load_problem
 from utils.data_utils import dataset_to_input
@@ -71,7 +73,7 @@ def classical(args, problem, actual):
     yield "clairvoyant_ortools", None, (oracle, oracle_tour, oracle_times, elapsed, report)
 
 
-def msa_routes(args, problem, actual, sample, pool, stops, seed, executor, model):
+def msa_routes(args, problem, actual, sample, pool, stops, seed, executor, model, wave_prior):
     device = torch.device(args.device)
     if model is not None:
         start = perf_counter()
@@ -80,7 +82,8 @@ def msa_routes(args, problem, actual, sample, pool, stops, seed, executor, model
         yield "greedy_ppo", None, (cost.item(), tour, times, perf_counter() - start, {})
 
     for prior in args.priors:
-        factory = BostonRoadScenarios(pool, stops, problem.NAME, prior, seed, for_ortools=model is None)
+        factory = BostonRoadScenarios(pool, stops, problem.NAME, prior, seed, for_ortools=model is None,
+                                      wave_prior=wave_prior)
         if model is None:
             objective, elapsed, details = evaluate_instance(args, problem, sample, executor=executor,
                                                               return_details=True, scenario_factory=factory,
@@ -102,6 +105,11 @@ def run(args):
     with np.load(args.pool) as arrays:
         pool = dict(arrays)
     pool_hash = file_hash(args.pool)
+    pattern = getattr(args, "arrival_pattern", DEFAULT_ARRIVAL_PATTERN)
+    wave_prior = None
+    if pattern == DISTRICT_WAVES and args.method in ("ppo-msa", "ortools-msa"):
+        args.wave_training_seed, args.wave_training_days = 192533, 8192
+        wave_prior = DistrictWavePrior(pool, args.wave_training_seed, args.wave_training_days)
     problem = load_problem(args.problem)
     device = torch.device(args.device)
     archive = None
@@ -110,12 +118,16 @@ def run(args):
         model, config = load_model(str(args.checkpoint))
         if config["problem"] != problem.NAME or config["boston_pool_sha256"] != pool_hash:
             raise ValueError("Checkpoint problem or road pool differs from the evaluation")
+        if config.get("boston_arrival_pattern", DEFAULT_ARRIVAL_PATTERN) != pattern:
+            raise ValueError("Checkpoint and evaluation use different arrival patterns")
         model.to(device).eval()
         set_decode_type(model, "greedy")
         train_arm, training_seed = config["boston_arm"], config["seed"]
         checkpoint_hash = file_hash(args.checkpoint)
         if args.archive:
             manifest = json.loads(args.archive.with_suffix(".json").read_text())
+            if manifest.get("arrival_pattern", DEFAULT_ARRIVAL_PATTERN) != pattern:
+                raise ValueError("Archive and evaluation use different arrival patterns")
             if (manifest["checkpoint_sha256"], manifest["pool_sha256"], manifest["sample_seed"]) != (
                 checkpoint_hash, pool_hash, TEST_SEED,
             ):
@@ -125,7 +137,8 @@ def run(args):
                            if row["test_arm"] == args.test_arm and row["method"] == "ppo"}
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    data = BostonDays(pool, 2, args.test_arm, TEST_SEED, args.offset + args.num_samples, problem.NAME)
+    data = BostonDays(pool, 2, args.test_arm, TEST_SEED, args.offset + args.num_samples, problem.NAME,
+                      arrival_pattern=pattern)
     context = create_scenario_executor(args.workers) if args.method == "ortools-msa" and args.workers > 1 else nullcontext(None)
     rows = []
     with context as executor:
@@ -141,7 +154,7 @@ def run(args):
             elif args.method == "online-ortools":
                 routes = (("online_ortools", None, timed_online(args, problem, actual)),)
             else:
-                routes = msa_routes(args, problem, actual, sample, pool, stops, seed, executor, model)
+                routes = msa_routes(args, problem, actual, sample, pool, stops, seed, executor, model, wave_prior)
             for method, prior, (objective, tour, times, runtime, details) in routes:
                 tour = torch.as_tensor(tour).cpu().reshape(1, -1)
                 times = torch.as_tensor(times).cpu()
@@ -156,6 +169,8 @@ def run(args):
                 scores.setdefault("late_customer_share", 0.)
                 scores.setdefault("depot_reloads", 0)
                 scores.setdefault("waiting_minutes", max(0., scores["return_minutes"] - scores["driving_minutes"] - 3 * CUSTOMERS))
+                if method == "online_ortools" and pattern == DISTRICT_WAVES and args.online_time_ms in (1000, 5000):
+                    method = f"online_ortools_{args.online_time_ms // 1000}s"
                 rows.append(dict(problem=problem.NAME, test_arm=args.test_arm, sample=index,
                                  fingerprint=fingerprint, method=method, prior=prior,
                                  train_arm=train_arm, seed=training_seed, scenario_seed=seed if prior else None,
@@ -180,6 +195,7 @@ def main():
     parser.add_argument("method", choices=("classical", "online-ortools", "ortools-msa", "ppo-msa"))
     parser.add_argument("--problem", choices=VARIANTS, required=True)
     parser.add_argument("--test-arm", choices=TEST_ARMS, required=True)
+    parser.add_argument("--arrival-pattern", choices=ARRIVAL_PATTERNS, default=DEFAULT_ARRIVAL_PATTERN)
     parser.add_argument("--pool", type=Path, default=POOL)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--num-samples", type=int, default=1)

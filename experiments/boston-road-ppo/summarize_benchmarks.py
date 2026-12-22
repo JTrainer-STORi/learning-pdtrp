@@ -15,6 +15,7 @@ from summarize import save_rows
 KEYS = ("problem", "test_arm", "method", "prior", "train_arm", "seed")
 METRICS = ("objective", "driving_minutes", "lateness_minutes", "late_customer_share", "depot_reloads",
            "return_minutes", "request_delay", "waiting_minutes", "runtime_seconds")
+WAVE_ONLINE = ("online_ortools_1s", "online_ortools_5s")
 CLASSICAL = ("nearest_neighbour", "first_come_first_served", "online_ortools", "clairvoyant_ortools")
 
 
@@ -47,9 +48,12 @@ def read_shards(roots):
 def verify_coverage(runs, samples):
     expected = set()
     methods = {key[2] for key in runs}
+    classical = CLASSICAL
+    if methods.intersection(WAVE_ONLINE):
+        classical = tuple(name for name in CLASSICAL if name != "online_ortools") + WAVE_ONLINE
     for problem, arm in product(VARIANTS, TEST_ARMS):
-        if methods.intersection(CLASSICAL):
-            rules = (*CLASSICAL, "earliest_deadline", "window_lookahead") if problem in WITH_WINDOWS else CLASSICAL
+        if methods.intersection(classical):
+            rules = (*classical, "earliest_deadline", "window_lookahead") if problem in WITH_WINDOWS else classical
             expected.update((problem, arm, rule, "", "", "") for rule in rules)
         if "ortools_msa" in methods:
             expected.update((problem, arm, "ortools_msa", prior, "", "") for prior in TRAIN_ARMS)
@@ -98,14 +102,22 @@ def summarize(runs):
             if candidate[1] == "profiled" and control[1] == "shuffled":
                 timing_effects[problem, label, train_arm, seed][test_arm] = differences
 
-        nearest, online, oracle = [(method, "", "", "") for method in
-                                   ("nearest_neighbour", "online_ortools", "clairvoyant_ortools")]
-        compare(online, nearest)
-        compare(oracle, online)
+        nearest = ("nearest_neighbour", "", "", "")
+        oracle = ("clairvoyant_ortools", "", "", "")
         compare(("ortools_msa", "profiled", "", ""), ("ortools_msa", "shuffled", "", ""))
-        for prior in TRAIN_ARMS:
-            compare(("ortools_msa", prior, "", ""), online)
+        compare((WAVE_ONLINE[1], "", "", ""), (WAVE_ONLINE[0], "", "", ""))
+        for name in ("online_ortools", *WAVE_ONLINE):
+            online = (name, "", "", "")
+            compare(online, nearest)
+            compare(oracle, online)
+            for prior in TRAIN_ARMS:
+                compare(("ortools_msa", prior, "", ""), online)
         for method, prior, train_arm, seed in methods:
+            if method in ("greedy_ppo", "ppo_msa"):
+                candidate = method, prior, train_arm, seed
+                for control in methods:
+                    if control[0] in (*CLASSICAL, *WAVE_ONLINE, "earliest_deadline", "window_lookahead", "ortools_msa"):
+                        compare(candidate, control)
             if method == "ppo_msa":
                 compare((method, prior, train_arm, seed), ("greedy_ppo", "", train_arm, seed))
                 if prior == "profiled":

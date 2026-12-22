@@ -19,7 +19,56 @@ waiting rule. Archived Boston array `27046179` used 10 seconds without
 improvement and a 60-second per-solve cap for the clairvoyant rows. The
 launcher now matches the 60-second patience used in the earlier oracle runs.
 
-## What the MSA priors know
+## Wave-only benchmark suite
+
+Use these three independent arrays for the district waves from PPO jobs
+`27060569` (PDTRP) and `27095670` (the three constrained variants). They
+cover all three timing conditions and 192 days per condition. Online OR-Tools
+gets **1 s and 5 s per replan** on every day. The array writes separate
+`solve-1000ms/` and `solve-5000ms/` shards with method labels
+`online_ortools_1s` and `online_ortools_5s`. Pass the parent directory to
+the suite summarizer to compare both budgets against PPO and each other.
+Only the 5 s pass runs the other classical methods and supplies the online
+incumbent for non-window oracles. MSA keeps its 100 ms per-scenario cap.
+Each PPO checkpoint is checked against its original
+test manifest and each test day against its archived fingerprint.
+
+Sync the experiment directory, including `wave_prior.py`, to the HEC checkout.
+Keep the original jobs under `artifacts/road-networks/boston/ppo/hec/` and
+the pool at `artifacts/road-networks/boston/ppo/boston-road-pool.npz`.
+From HEC home run
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/boston-road-ppo/"hec-boston-wave-{baselines,ortools-msa,ppo-msa}.sh .
+sbatch hec-boston-wave-baselines.sh
+sbatch hec-boston-wave-ortools-msa.sh
+sbatch hec-boston-wave-ppo-msa.sh
+```
+
+The arrays contain 144 classical, 144 OR-Tools MSA and 288 GPU PPO tasks.
+They set no Slurm time limit or array concurrency cap.
+[HEC job arrays](https://lancaster-hec.readthedocs.io/en/latest/jobarrays.html)
+· [HEC GPU jobs](https://lancaster-hec.readthedocs.io/en/latest/gpu.html)
+
+`benchmarks.py --arrival-pattern district-waves` selects wave test days and
+the pilot's empirical wave prior. The default remains `hourly-profiles`.
+Both MSA planners use 8,192 simulated training days (seed 192533) to sample
+future citywide call times given the observed clock and call history. They
+sample district counts compatible with revealed stops and favour layouts
+that fit the sampled waves. At a common query and state the two priors share
+future addresses and call times. The profiled prior aligns as many addresses
+as possible with their district waves. The shuffled prior assigns times
+randomly. Both use training addresses and neither sees future test calls.
+The same prior is used on shifted days. If calls remain after minute 291,
+the sampler allows a tail up to minute 299. JSON shards record the arrival
+pattern and, for wave MSA, the training seed and sample count.
+
+Use the summarizer below with the three new array directories and a distinct
+output directory such as `results/customer-generation/boston-wave-benchmarks`.
+It pairs greedy PPO and PPO + MSA with every classical and OR-Tools MSA
+control per seed. Positive savings favour the first method in each contrast.
+
+## What the hourly MSA priors know
 
 Both priors rebuild the remaining day from the calls observed so far, including
 served customers, the known 50-stop total, and the five-district, 4–14 stops per
@@ -41,7 +90,7 @@ windows with the Boston opening and closing rules. For the distance-only
 problems, OR-Tools scenario completions enforce release-aware dispatch and
 automatic waiting when the hypothetical queue is empty.
 
-## Submit from your HEC home directory
+## Submit the hourly benchmarks from your HEC home directory
 
 Sync the updated checkout to `$global_storage/learning-pdtrp`. The scripts use
 the road pool already staged there and the existing epoch-199 checkpoints and

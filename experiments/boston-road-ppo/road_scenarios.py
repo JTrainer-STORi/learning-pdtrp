@@ -10,7 +10,9 @@ from utils.ortools_baselines import scenario_from_nodes
 
 
 class BostonRoadScenarios:
-    def __init__(self, pool, actual_ids, problem, prior, seed, *, for_ortools, district_profiles=None):
+    def __init__(self, pool, actual_ids, problem, prior, seed, *, for_ortools, district_profiles=None,
+                 wave_prior=None):
+        self.wave_prior = wave_prior
         self.pool = pool
         self.actual_ids = actual_ids
         self.problem = problem
@@ -37,9 +39,20 @@ class BostonRoadScenarios:
         scenarios = []
         if len(known) == CUSTOMERS + 1:
             count = 1  # Every scenario would contain the same revealed work.
-        for _ in range(count):
-            future = self.future_locations(rng, observed)
-            calls = self.future_calls(rng, future, now)
+        if self.wave_prior is not None:
+            timing_seed, planning_seed = clock_seed.spawn(2)
+            rng = np.random.default_rng(planning_seed)
+            locations, slots = self.wave_prior.scenarios(
+                None, self.prior, sources, actual["arrival_times"][0, known].numpy(), now, count, timing_seed,
+            )
+        for i in range(count):
+            if self.wave_prior is None:
+                future = self.future_locations(rng, observed)
+                calls = self.future_calls(rng, future, now)
+            else:
+                # Keep node order and demand draws paired across timing priors.
+                order = np.argsort(locations[i])
+                future, calls = locations[i, order], slots[i, order]
             planning = self.planning_input(actual, known, sources, future, calls, rng)
             if self.for_ortools:
                 scenarios.append(self.ortools_scenario(planning, known, unserved, feasible, current, state, now))
