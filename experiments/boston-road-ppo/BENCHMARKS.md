@@ -191,3 +191,42 @@ PYTHONPATH=. .venv/bin/python experiments/boston-road-ppo/summarize_msa_budgets.
     --k20-1s "$HOME/luna/hec/K20_1S_ID" --k10-5s "$HOME/luna/hec/K10_5S_ID" \
     --out results/customer-generation/boston-road-msa-budgets
 ```
+
+## Longer OR-Tools MSA searches on district waves
+
+Use the same four budgets and CPU allocations as the hourly sweep above.
+Each array has 72 tasks of eight days, covering days 0–47 for each problem
+and timing condition under both priors. Each scenario has a hard search cap.
+There is no Slurm wall-time directive or concurrency cap. The shared runner
+uses the same scenario seed (819575) and district-wave prior as the 192-day
+wave reference. The arrays can run independently.
+
+Sync this directory to the HEC checkout and run from home.
+
+```bash
+cp "$global_storage/learning-pdtrp/experiments/boston-road-ppo/"hec-boston-wave-msa-k{5-1s,10-1s,20-1s,10-5s}.sh .
+sbatch hec-boston-wave-msa-k5-1s.sh
+sbatch hec-boston-wave-msa-k10-1s.sh
+sbatch hec-boston-wave-msa-k20-1s.sh
+sbatch hec-boston-wave-msa-k10-5s.sh
+```
+
+Use the completed `hec-boston-wave-ortools-msa.sh` array for `--archived`
+and the `hec-boston-wave-ppo-msa.sh` array for the optional `--ppo` comparison.
+Copy each array directory from `artifacts/road-networks/boston/ppo/hec/` and
+replace the example IDs below with the corresponding local directory names.
+
+```bash
+PYTHONPATH=. .venv/bin/python experiments/boston-road-ppo/summarize_msa_budgets.py \
+    --arrival-pattern district-waves --archived "$HOME/luna/WAVE_REFERENCE_ID" \
+    --k5-1s "$HOME/luna/K5_1S_ID" --k10-1s "$HOME/luna/K10_1S_ID" \
+    --k20-1s "$HOME/luna/K20_1S_ID" --k10-5s "$HOME/luna/K10_5S_ID" \
+    --ppo "$HOME/luna/WAVE_PPO_MSA_ID" \
+    --out results/customer-generation/boston-wave-msa-budgets
+```
+
+The standard summary and paired effects use the same 48 days at every budget.
+With `--ppo`, `ppo-vs-msa-budgets.csv` reports OR-Tools MSA cost minus PPO
+cost by training arm and seed, with paired day-bootstrap intervals. Positive
+values favour PPO. The prior column identifies the OR-Tools forecast and the
+matching PPO + MSA forecast. Greedy PPO uses no forecast at evaluation.

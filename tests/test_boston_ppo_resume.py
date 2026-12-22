@@ -390,3 +390,36 @@ def test_wave_online_budgets_share_days_and_compare_separately(tmp_path, monkeyp
     runs = read_shards([tmp_path])
     _, effects = summarize(runs)
     assert any(row["contrast"] == "online_ortools_5s vs online_ortools_1s" for row in effects)
+
+
+def test_wave_msa_budget_comparison_uses_matching_ppo_days(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(EXPERIMENT.parent))
+    import summarize_msa_budgets as budgets
+
+    monkeypatch.setattr(budgets, "VARIANTS", ("pdtrp",))
+    monkeypatch.setattr(budgets, "TEST_ARMS", ("profiled",))
+    monkeypatch.setattr(budgets, "DAYS", 2)
+
+    def series(days, cost):
+        return {i: dict(dict.fromkeys(budgets.METRICS, cost), fingerprint=str(i),
+                        pool_sha256="pool", scenario_seed=str(i)) for i in range(days)}
+
+    def load(root, config, pattern):
+        assert pattern == "district-waves"
+        days = 192 if config == budgets.ARCHIVED else 2
+        return {("pdtrp", "profiled", "ortools_msa", prior, "", ""): series(days, 15)
+                for prior in budgets.TRAIN_ARMS}
+
+    ppo = {("pdtrp", "profiled", method, prior, train, seed): series(3, 12)
+           for method, prior in (("greedy_ppo", ""), ("ppo_msa", "profiled"), ("ppo_msa", "shuffled"))
+           for train in budgets.TRAIN_ARMS for seed in ("0", "1", "2")}
+    monkeypatch.setattr(budgets, "load", load)
+    monkeypatch.setattr(budgets, "read_shards", lambda roots: ppo)
+    budgets.compare("reference", budgets.SWEEP, tmp_path, "district-waves", "ppo")
+    with (tmp_path / "ppo-vs-msa-budgets.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 120
+    assert all(float(r["mean_objective_saved"]) == 3 and r["days"] == "2" for r in rows)
+    next(iter(ppo.values()))[0]["fingerprint"] = "wrong"
+    with pytest.raises(ValueError, match="Unmatched PPO input"):
+        budgets.compare("reference", budgets.SWEEP, tmp_path, "district-waves", "ppo")
